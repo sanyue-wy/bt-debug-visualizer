@@ -1,0 +1,12 @@
+[package]
+name = "protocol"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+errors = { path = "../errors" }
+thiserror.workspace = true
+
+[dev-dependencies]
+framing = { path = "../framing" }

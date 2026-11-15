@@ -1,0 +1,9 @@
+[package]
+name = "device"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+errors = { path = "../errors" }
+serde.workspace = true

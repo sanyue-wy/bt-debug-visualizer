@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/framing", "crates/transport", "crates/protocol", "crates/pdef",
+  "crates/gate", "crates/validate", "crates/device", "crates/store",
+  "crates/session", "crates/errors", "crates/logging", "bin/bt-debugd",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "LicenseRef-Proprietary"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serialport = "4"   # MPL-2.0: lock via Cargo.lock, never vendor/modify
+cobs = "0.5"
+crc = "3"
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+schemars = "0.8"
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+axum = { version = "0.7", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs"] }
+getrandom = "0.2"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_System_ProcessStatus",
+] }
+regex = "1"
+humantime = "2"
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tracing-appender = "0.2"
+thiserror = "1"
+clap = { version = "4", features = ["derive"] }
+proptest = "1"

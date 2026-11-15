@@ -1,0 +1,14 @@
+[package]
+name = "framing"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+cobs.workspace = true
+crc.workspace = true
+thiserror.workspace = true
+errors = { path = "../errors" }
+
+[dev-dependencies]
+proptest.workspace = true

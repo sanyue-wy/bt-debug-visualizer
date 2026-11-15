@@ -1,0 +1,9 @@
+{
+  "_header": {
+    "magic": "BTDG",
+    "schema_version": 1,
+    "payload_len": 142,
+    "crc32": 3140499133
+  },
+  "payload": {"rules":[{"id":"write-states","type":"states","target":{"all":true},"allowed":["idle","running","calibrating","sleep"],"direction":"write"}]}
+}

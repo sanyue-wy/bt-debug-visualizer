@@ -1,0 +1,35 @@
+/* Design tokens extracted from design/prototype/index.html (approved 2026-11-14).
+   Light pale-cyan is the default; dark = soft deep teal. Accent variants: cyan / mint / mist. */
+:root {
+  --bg: #f6fafb; --panel: #fff; --panel2: #f1f7f8;
+  --bd: #e4eef0; --bd2: #d3e2e5;
+  --tx: #0f2a33; --tx2: #5b7480; --tx3: #5b7480;
+  --ac: #5cc8d6; --ac-h: #3fb4c4; --ac-tx: #1a7d8a; --ac-tint: #e8f7f9; --ac-on: #0f2a33;
+  --ok: #3aa57a; --warn: #d9a441; --err: #e06666;
+  --ok-tx: #2b7f5d; --warn-tx: #8f6a1c; --err-tx: #c04848;
+  --grid: rgba(15,42,51,.045); --tgt: #7d939c;
+  --sh: 0 1px 2px rgba(15,40,50,.04), 0 8px 24px rgba(15,40,50,.05);
+  --radius: 12px; --gap: 16px; --pad: 24px; --t: 150ms;
+  --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --ui: Inter, -apple-system, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+}
+[data-accent="mint"] { --ac: #6fd1b8; --ac-h: #4fbfa2; --ac-tint: #e7f8f3; --ac-tx: #237a64; }
+[data-accent="mist"] { --ac: #7fb3e0; --ac-h: #5f9ed4; --ac-tint: #edf4fb; --ac-tx: #3b76ad; }
+[data-theme="dark"] {
+  --bg: #0d1b20; --panel: #12252b; --panel2: #172d34; --bd: #1f363d; --bd2: #2a454d;
+  --tx: #e3f0f2; --tx2: #93acb3; --tx3: #8ca6ae; --ac-tint: #173a42; --ac-tx: #7fd6e1;
+  --ok-tx: #6cc9a0; --warn-tx: #e6bf6e; --err-tx: #f08c8c;
+  --grid: rgba(255,255,255,.04); --tgt: #7f99a1;
+  --sh: 0 1px 2px rgba(0,0,0,.2), 0 8px 24px rgba(0,0,0,.18);
+}
+[data-theme="dark"][data-accent="mint"] { --ac-tint: #173b33; --ac-tx: #8fdcc8; }
+[data-theme="dark"][data-accent="mist"] { --ac-tint: #1a3247; --ac-tx: #a3c8ea; }
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--tx); font: 14px/1.5 var(--ui); -webkit-font-smoothing: antialiased; }
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+button { font-family: inherit; transition: background var(--t), border-color var(--t), color var(--t); }
+a { color: var(--ac-tx); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.dot.dirty { background: var(--warn); } .dot.ok { background: var(--ok); } .dot.fail { background: var(--err); }

@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>蓝牙调试上位机 风格稿</title>
+    <style>
+      /* offline: system font stack (replaces Inter web font) */
+      html,body,button,input,select{font-family:Inter,"Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;}
+      .x-app {
+        --bg: #f6fafb; --panel: #fff; --panel2: #f1f7f8; --bd: #e4eef0; --bd2: #d3e2e5;
+        --tx: #0f2a33; --tx2: #5b7480; --tx3: #5b7480; --ac: #5cc8d6; --ac-h: #3fb4c4; --ac-tx: #1a7d8a; --ac-tint: #e8f7f9; --ac-on: #0f2a33;
+        --ok: #3aa57a; --warn: #d9a441; --err: #e06666; --ok-tx: #2b7f5d; --warn-tx: #8f6a1c; --err-tx: #c04848;
+        --grid: rgba(15,42,51,.045); --tgt: #7d939c;
+        --sh: 0 1px 2px rgba(15,40,50,.04), 0 8px 24px rgba(15,40,50,.05);
+        --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+        --ui: Inter, -apple-system, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+        position: fixed; inset: 0; z-index: 10; display: grid;
+        grid-template-rows: 64px 1fr; grid-template-columns: 196px 1fr 380px;
+        background: var(--bg); color: var(--tx); font: 14px/1.5 var(--ui); -webkit-font-smoothing: antialiased;
+      }
+      .x-app[data-theme="dark"] {
+        --bg: #0d1b20; --panel: #12252b; --panel2: #172d34; --bd: #1f363d; --bd2: #2a454d;
+        --tx: #e3f0f2; --tx2: #93acb3; --tx3: #8ca6ae; --ac-tint: #173a42; --ac-tx: #7fd6e1;
+        --ok-tx: #6cc9a0; --warn-tx: #e6bf6e; --err-tx: #f08c8c; --grid: rgba(255,255,255,.04); --tgt: #7f99a1;
+        --sh: 0 1px 2px rgba(0,0,0,.2), 0 8px 24px rgba(0,0,0,.18);
+      }
+      .x-app[data-accent="mint"] { --ac: #6fd1b8; --ac-h: #4fbfa2; }
+      .x-app[data-accent="mist"] { --ac: #7fb3e0; --ac-h: #5f9ed4; }
+      .x-app[data-accent="mint"]:not([data-theme="dark"]) { --ac-tint: #e7f8f3; --ac-tx: #237a64; }
+      .x-app[data-accent="mist"]:not([data-theme="dark"]) { --ac-tint: #edf4fb; --ac-tx: #3b76ad; }
+      .x-app[data-accent="mint"][data-theme="dark"] { --ac-tint: #173b33; --ac-tx: #8fdcc8; }
+      .x-app[data-accent="mist"][data-theme="dark"] { --ac-tint: #1a3247; --ac-tx: #a3c8ea; }
+      .x-app * { box-sizing: border-box; }
+      .x-app button, .x-app select, .x-app input, .x-app summary { transition: background .15s, border-color .15s, color .15s, box-shadow .15s, opacity .15s; }
+      .x-mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+      .x-grow { flex: 1; }
+      .x-ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+      /* top bar */
+      .x-top { grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; padding: 0 24px;
+        background: var(--panel); border-bottom: 1px solid var(--bd); white-space: nowrap; }
+      .x-brand { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 10px; letter-spacing: -.01em; margin-right: 8px; }
+      .x-logo { width: 26px; height: 26px; border-radius: 8px; background: var(--ac-tint); color: var(--ac-h); display: grid; place-items: center; }
+      .x-pill { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-radius: 999px;
+        background: var(--panel2); color: var(--tx2); font-size: 13px; }
+      .x-pill b { color: var(--tx); font-weight: 500; }
+      .x-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); position: relative; }
+      .x-pulse::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid var(--ok); animation: x-pulse 2s ease-out infinite; }
+      @keyframes x-pulse { from { transform: scale(.4); opacity: .7; } to { transform: scale(1.4); opacity: 0; } }
+      .x-state { display: inline-flex; align-items: center; height: 30px; padding: 0 6px 0 12px; border-radius: 999px; font-size: 13px; font-weight: 500;
+        background: color-mix(in srgb, var(--sc) 13%, transparent); color: color-mix(in srgb, var(--sc) 62%, var(--tx)); --sc: var(--ok); }
+      .x-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--sc); margin-right: 8px; }
+      .x-state select { background: transparent; color: inherit; border: 0; font: inherit; outline: none; cursor: pointer; height: 28px; }
+      .x-state select option { background: var(--panel); color: var(--tx); }
+      .x-pop { position: relative; }
+      .x-pop summary { list-style: none; cursor: pointer; height: 32px; padding: 0 12px; border-radius: 8px; color: var(--tx2); font-size: 13px;
+        display: inline-flex; align-items: center; gap: 6px; }
+      .x-pop summary::-webkit-details-marker { display: none; }
+      .x-pop summary:hover, .x-pop[open] summary { background: var(--panel2); color: var(--tx); }
+      .x-pop dl { position: absolute; right: 0; top: 40px; z-index: 20; margin: 0; width: 260px; padding: 16px 20px; display: grid; grid-template-columns: auto 1fr; gap: 10px 16px;
+        background: var(--panel); border: 1px solid var(--bd); border-radius: 12px; box-shadow: var(--sh); font-size: 13px; }
+      .x-pop dt { color: var(--tx2); } .x-pop dd { margin: 0; text-align: right; }
+
+      /* sidebar */
+      .x-side { background: var(--panel); border-right: 1px solid var(--bd); padding: 20px 14px; display: flex; flex-direction: column; gap: 2px; overflow: auto; }
+      .x-dev { display: block; width: 100%; height: 40px; margin-bottom: 20px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--bd);
+        background: var(--panel2); color: var(--tx); font: 500 13px var(--ui); cursor: pointer; }
+      .x-dev:hover { border-color: var(--bd2); }
+      .x-nav { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 12px; border-radius: 10px; color: var(--tx2);
+        cursor: pointer; border: 0; background: none; font: inherit; font-size: 14px; text-align: left; width: 100%; }
+      .x-nav:hover { background: var(--panel2); color: var(--tx); }
+      .x-nav.on { background: var(--ac-tint); color: var(--tx); font-weight: 500; }
+      .x-nav.on .x-ic { color: var(--ac-h); }
+      .x-side-foot { margin-top: auto; display: flex; align-items: center; gap: 4px; padding-top: 16px; }
+      .x-icbtn { width: 36px; height: 36px; border-radius: 10px; border: 0; background: none; color: var(--tx2); cursor: pointer; display: grid; place-items: center; }
+      .x-icbtn:hover { background: var(--panel2); color: var(--tx); }
+      .x-sw { display: flex; margin-left: auto; }
+      .x-sw button { width: 26px; height: 32px; border: 0; background: transparent; cursor: pointer; padding: 0; display: grid; place-items: center; }
+      .x-sw button::before { content: ""; width: 14px; height: 14px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 2px var(--panel), 0 0 0 3px transparent; transition: box-shadow .15s; }
+      .x-sw button.on::before { box-shadow: 0 0 0 2px var(--panel), 0 0 0 3px var(--c); }
+
+      /* main */
+      .x-main { display: flex; flex-direction: column; gap: 16px; padding: 32px; overflow: auto; min-height: 0; min-width: 0; }
+      .x-card { background: var(--panel); border: 1px solid var(--bd); border-radius: 12px; box-shadow: var(--sh); }
+      .x-bar { display: flex; align-items: center; gap: 16px; }
+      .x-bar h1 { margin: 0; font: 600 20px/1.3 var(--ui); letter-spacing: -.015em; }
+      .x-seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--bd); }
+      .x-seg button { position: relative; border: 0; background: transparent; color: var(--tx2); font: 500 13px var(--ui); height: 30px; padding: 0 14px; border-radius: 8px; cursor: pointer; }
+      .x-seg button:hover { color: var(--tx); }
+      .x-seg button.on { background: var(--panel); color: var(--tx); box-shadow: 0 1px 2px rgba(15,40,50,.08); }
+      .x-seg button.has-dirty::after { content: ""; position: absolute; top: 6px; right: 5px; width: 5px; height: 5px; border-radius: 50%; background: var(--warn); }
+      .x-ros { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+      .x-ro { padding: 20px 24px; }
+      .x-ro p { margin: 0; font-size: 13px; color: var(--tx2); }
+      .x-ro b { display: block; margin-top: 6px; font: 500 32px/1.1 var(--mono); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+      .x-ro b small { font: 400 14px var(--ui); color: var(--tx3); margin-left: 6px; letter-spacing: 0; }
+      .x-ro--act b { color: var(--ac-tx); }
+      .x-ro--act.is-over b { color: var(--err-tx); }
+      .x-chart { flex: 1; min-height: 380px; display: flex; flex-direction: column; padding: 20px 24px 16px; gap: 12px; }
+      .x-chart-h { display: flex; align-items: center; gap: 20px; font-size: 13px; color: var(--tx2); }
+      .x-leg { display: flex; gap: 16px; }
+      .x-leg span::before { content: ""; display: inline-block; width: 16px; height: 0; vertical-align: middle; margin-right: 8px; border-top: 2px var(--s, solid) var(--c); }
+      .x-spk { color: var(--err-tx); }
+      .x-plots { flex: 1; display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+      .x-plot { flex: 1; position: relative; min-height: 0; display: flex; }
+      .x-plot canvas { flex: 1; width: 100%; min-height: 0; display: block; }
+      .x-plot-t { position: absolute; left: 48px; top: 0; font-size: 12px; color: var(--tx3); display: none; }
+      .x-app[data-view="both"] .x-plot-t { display: block; }
+      .x-app[data-view="0"] .x-plot[data-k="1"], .x-app[data-view="1"] .x-plot[data-k="0"] { display: none; }
+
+      .x-btn { height: 36px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--bd2); background: transparent;
+        color: var(--tx); font: 500 13px var(--ui); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+      .x-btn:hover:not(:disabled) { background: var(--panel2); }
+      .x-btn--pri { background: var(--ac); border-color: var(--ac); color: var(--ac-on); }
+      .x-btn--pri:hover:not(:disabled) { background: var(--ac-h); border-color: var(--ac-h); }
+      .x-btn:disabled { opacity: .4; cursor: not-allowed; }
+      .x-btn--lg { height: 48px; font-size: 15px; width: 100%; }
+      .x-kbd { font: 12px var(--mono); padding: 1px 6px; border-radius: 5px; background: transparent; color: var(--ac-on); border: 1px solid rgba(15,42,51,.35); }
+
+      /* param panel */
+      .x-panel { background: var(--panel); border-left: 1px solid var(--bd); display: flex; flex-direction: column; min-height: 0; }
+      .x-panel-h { padding: 28px 28px 8px; display: flex; flex-direction: column; gap: 16px; }
+      .x-panel-h h2 { margin: 0; font: 600 16px var(--ui); display: flex; align-items: baseline; gap: 10px; }
+      .x-panel-h h2 small { font: 400 12px var(--ui); color: var(--tx3); }
+      .x-panel-h .x-seg { display: flex; } .x-panel-h .x-seg button { flex: 1; }
+      .x-plist { flex: 1; overflow: auto; padding: 8px 28px; }
+      .x-app[data-loop="pos"] .x-group[data-g="spd"], .x-app[data-loop="spd"] .x-group[data-g="pos"] { display: none; }
+      .x-prow { padding: 20px 0; border-bottom: 1px solid var(--bd); }
+      .x-prow:last-child { border-bottom: 0; }
+      .x-prow-h { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; color: var(--tx2); }
+      .x-pname { font: 600 14px var(--ui); color: var(--tx); }
+      .x-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); opacity: 0; transition: opacity .15s; }
+      .is-dirty .x-dot { opacity: 1; }
+      .is-bad .x-dot { opacity: 1; background: var(--err); }
+      .x-ram { color: var(--tx3); display: inline-grid; place-items: center; cursor: help; }
+      .x-ram .x-ic { width: 14px; height: 14px; }
+      .x-pdev { margin-left: auto; font-size: 12px; color: var(--tx3); opacity: 0; transition: opacity .15s; }
+      .is-dirty .x-pdev, .is-bad .x-pdev { opacity: 1; }
+      .x-step { display: flex; align-items: center; gap: 8px; }
+      .x-step button { width: 44px; height: 44px; border-radius: 10px; border: 1px solid var(--bd); background: var(--panel); color: var(--tx2); font: 400 20px var(--ui); cursor: pointer; }
+      .x-step button:hover { background: var(--panel2); color: var(--tx); }
+      .x-num { flex: 1; min-width: 0; height: 44px; border-radius: 10px; border: 1px solid var(--bd); background: var(--bg); color: var(--tx);
+        font: 500 22px var(--mono); padding: 0 12px; text-align: center; -moz-appearance: textfield; }
+      .x-num::-webkit-inner-spin-button { -webkit-appearance: none; }
+      .x-num:focus { outline: none; border-color: var(--ac); box-shadow: 0 0 0 3px var(--ac-tint); }
+      .is-dirty .x-num { border-color: color-mix(in srgb, var(--warn) 55%, var(--bd)); }
+      .is-bad .x-num { border-color: var(--err); color: var(--err-tx); }
+      .x-prow input[type="range"] { width: 100%; margin: 12px 0 0; height: 4px; accent-color: var(--ac); cursor: pointer; }
+      .x-err { margin: 8px 0 0; color: var(--err-tx); font-size: 12px; display: none; }
+      .is-bad .x-err { display: block; }
+      .x-panel-f { padding: 20px 28px 24px; border-top: 1px solid var(--bd); display: flex; flex-direction: column; gap: 12px; background: var(--panel); }
+      .x-pending { display: flex; align-items: center; font-size: 13px; color: var(--tx2); }
+      .x-pending b { color: var(--warn-tx); font-weight: 600; }
+      .x-pending .x-bad { color: var(--err-tx); margin-left: 8px; }
+      .x-lock { margin: 0; font-size: 12px; color: var(--err-tx); }
+      .x-ghosts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+      /* modal */
+      .x-mask { position: fixed; inset: 0; z-index: 30; background: rgba(15,42,51,.28); backdrop-filter: blur(4px); display: none; place-items: center; }
+      .x-mask.on { display: grid; }
+      .x-modal { width: min(520px, 92vw); background: var(--panel); border: 1px solid var(--bd); border-radius: 16px; box-shadow: 0 24px 64px rgba(15,40,50,.16); animation: x-in .15s ease-out; }
+      .x-modal-h { padding: 24px 28px 8px; display: flex; align-items: center; }
+      .x-modal-h h3 { margin: 0; font: 600 17px var(--ui); flex: 1; }
+      .x-modal-b { padding: 8px 28px 16px; max-height: 60vh; overflow: auto; }
+      .x-modal-f { padding: 16px 28px 24px; display: flex; gap: 8px; justify-content: flex-end; }
+      .x-tbl { width: 100%; border-collapse: collapse; font-size: 14px; }
+      .x-tbl th { text-align: left; font: 500 12px var(--ui); color: var(--tx3); padding: 8px 0; border-bottom: 1px solid var(--bd); }
+      .x-tbl td { padding: 12px 0; border-bottom: 1px solid var(--bd); }
+      .x-tbl tr:last-child td { border-bottom: 0; }
+      .x-tbl td.chg { color: var(--warn-tx); } .x-tbl td.bad { color: var(--err-tx); }
+      .x-prog { list-style: none; margin: 0; padding: 0; }
+      .x-prog li { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--bd); color: var(--tx3); }
+      .x-prog li .ic { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--bd2); display: grid; place-items: center; font: 11px var(--mono); }
+      .x-prog li .rs { margin-left: auto; font-size: 12px; }
+      .x-prog li.run { color: var(--tx); } .x-prog li.run .ic { border-color: var(--ac); border-top-color: transparent; animation: x-spin .6s linear infinite; }
+      .x-prog li.ok { color: var(--tx); } .x-prog li.ok .ic { border-color: var(--ok); background: var(--ok); color: #fff; }
+      .x-prog li.ok .rs { color: var(--ok-tx); }
+      .x-prog li.fail { color: var(--tx); } .x-prog li.fail .ic { border-color: var(--err); background: var(--err); color: #fff; }
+      .x-prog li.fail .rs { color: var(--err-tx); }
+      @keyframes x-spin { to { transform: rotate(360deg); } }
+      .x-banner { margin-top: 16px; padding: 12px 16px; border-radius: 10px; display: none; align-items: center; gap: 12px; font-size: 13px;
+        background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn-tx); }
+      .x-banner.on { display: flex; }
+      .x-banner.ok { background: color-mix(in srgb, var(--ok) 13%, transparent); color: var(--ok-tx); }
+      .x-banner span { flex: 1; }
+
+      /* toast */
+      .x-toasts { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 40; display: flex; flex-direction: column; gap: 8px; align-items: center; }
+      .x-toast { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--bd); color: var(--tx);
+        padding: 10px 16px; border-radius: 999px; font-size: 13px; box-shadow: var(--sh); animation: x-in .15s ease-out; }
+      .x-toast::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--c, var(--ac)); }
+      @keyframes x-in { from { transform: translateY(6px); opacity: 0; } }
+      .x-app [data-pg].x-off { display: none; }
+      .x-cal { padding: 20px 24px; display: flex; flex-direction: column; gap: 12px; }
+      .x-cal p { margin: 0; font-size: 13px; color: var(--tx2); }
+      .x-cal-r { font-size: 14px; color: var(--tx); line-height: 1.7; }
+      @media (max-width: 1100px) { .x-app { grid-template-columns: 72px 1fr 340px; } .x-nav span, .x-dev, .x-sw { display: none; } .x-nav { justify-content: center; } .x-side-foot { flex-direction: column; } }
+      @media (max-width: 860px) {
+        .x-app { display: block; overflow: auto; }
+        .x-top { flex-wrap: wrap; padding: 10px 16px; gap: 8px; } .x-top .x-grow { display: none; }
+        .x-side { display: none; } .x-main { padding: 16px; } .x-chart { min-height: 320px; padding: 16px; }
+        .x-ros { gap: 8px; } .x-ro { padding: 14px; } .x-ro b { font-size: 22px; }
+        .x-panel { border-left: 0; border-top: 1px solid var(--bd); }
+        .x-btn, .x-seg button, .x-pop summary { min-height: 44px; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page" id="top">
+      <div class="x-app" id="app" data-theme="light" data-accent="cyan" data-view="0" data-loop="pos">
+        <header class="x-top">
+          <div class="x-brand"><span class="x-logo"><svg class="x-ic" viewBox="0 0 16 16"><path d="M4.5 5l7 6-3.5 3V2l3.5 3-7 6" /></svg></span>蓝牙调试上位机</div>
+          <span class="x-pill"><span class="x-pulse"></span>已连接</span>
+          <span class="x-pill"><b>小车-A01</b></span>
+          <label class="x-state" id="stateBadge">
+            <select id="stateSel" aria-label="切换设备状态">
+              <option>已连接空闲</option><option>运行中</option><option>标定中</option><option>故障</option>
+            </select>
+          </label>
+          <span class="x-grow"></span>
+          <details class="x-pop">
+            <summary>详情 <svg class="x-ic" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg></summary>
+            <dl>
+              <dt>端口</dt><dd class="x-mono">COM5 · 115200</dd>
+              <dt>UID</dt><dd class="x-mono">3F2A…9C10</dd>
+              <dt>采样</dt><dd class="x-mono" id="stats">48 样本/s · 60 FPS</dd>
+              <dt>固件</dt><dd>v1.4.2 · SPP</dd>
+            </dl>
+          </details>
+        </header>
+
+        <aside class="x-side">
+          <select class="x-dev" id="devSel" aria-label="选择设备">
+            <optgroup label="HC-05 · 小车"><option>小车-A01</option><option>小车-A02</option></optgroup>
+          </select>
+          <button class="x-nav" title="总览"><svg class="x-ic" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5" rx="1.2" /><rect x="9" y="2" width="5" height="5" rx="1.2" /><rect x="2" y="9" width="5" height="5" rx="1.2" /><rect x="9" y="9" width="5" height="5" rx="1.2" /></svg><span>总览</span></button>
+          <button class="x-nav on" title="电机 PID"><svg class="x-ic" viewBox="0 0 16 16"><path d="M1.5 10c2-6 4-6 6.5-2s4.5 4 6.5-2" /></svg><span>电机 PID</span></button>
+          <button class="x-nav" title="陀螺仪"><svg class="x-ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" /><ellipse cx="8" cy="8" rx="6" ry="2.4" /></svg><span>陀螺仪</span></button>
+          <button class="x-nav" title="整车"><svg class="x-ic" viewBox="0 0 16 16"><rect x="2" y="5" width="12" height="6" rx="2" /><circle cx="5" cy="12" r="1.5" /><circle cx="11" cy="12" r="1.5" /></svg><span>整车</span></button>
+          <button class="x-nav" title="参数集"><svg class="x-ic" viewBox="0 0 16 16"><path d="M3 4h10M3 8h10M3 12h6" /></svg><span>参数集</span></button>
+          <button class="x-nav" title="日志"><svg class="x-ic" viewBox="0 0 16 16"><path d="M4 2h6l3 3v9H4zM6 8h5M6 11h5" /></svg><span>日志</span></button>
+          <button class="x-nav" title="设置"><svg class="x-ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2" /><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4" /></svg><span>设置</span></button>
+          <div class="x-side-foot">
+            <button class="x-icbtn" id="themeBtn" title="切换深色" aria-label="切换深色"><svg class="x-ic" viewBox="0 0 16 16"><path d="M13 9.5A5.5 5.5 0 116.5 3a4.5 4.5 0 006.5 6.5z" /></svg></button>
+            <div class="x-sw" role="group" aria-label="强调色">
+              <button class="on" data-accent="cyan" title="淡青" aria-label="淡青" style="--c:#5cc8d6"></button>
+              <button data-accent="mint" title="薄荷" aria-label="薄荷" style="--c:#6fd1b8"></button>
+              <button data-accent="mist" title="雾蓝" aria-label="雾蓝" style="--c:#7fb3e0"></button>
+            </div>
+          </div>
+        </aside>
+
+        <main class="x-main" data-pg="pid">
+          <div class="x-bar">
+            <h1>电机 PID</h1>
+            <span class="x-grow"></span>
+            <div class="x-seg" id="viewSeg" role="group" aria-label="曲线">
+              <button class="on" data-view="0">位置环</button><button data-view="1">速度环</button><button data-view="both">双图</button>
+            </div>
+            <button class="x-btn" id="pauseBtn">暂停</button>
+          </div>
+          <div class="x-ros">
+            <div class="x-card x-ro"><p>目标</p><b id="roT">0<small>°</small></b></div>
+            <div class="x-card x-ro x-ro--act" id="roActCard"><p>实际</p><b id="roA">0<small>°</small></b></div>
+            <div class="x-card x-ro"><p>误差</p><b id="roE">0<small>°</small></b></div>
+          </div>
+          <section class="x-card x-chart">
+            <div class="x-chart-h">
+              <div class="x-leg"><span style="--c:var(--ac)">实际</span><span style="--c:var(--tgt);--s:dashed">目标</span></div>
+              <span class="x-grow"></span>
+              <span class="x-spk" id="spk"></span>
+            </div>
+            <div class="x-plots">
+              <div class="x-plot" data-k="0"><span class="x-plot-t">位置环 · °</span><canvas id="c0" aria-label="位置环目标与实际曲线"></canvas></div>
+              <div class="x-plot" data-k="1"><span class="x-plot-t">速度环 · rpm</span><canvas id="c1" aria-label="速度环目标与实际曲线"></canvas></div>
+            </div>
+          </section>
+        </main>
+
+        <aside class="x-panel" data-pg="pid">
+          <div class="x-panel-h">
+            <h2>参数 <small>范围 0 – 10</small></h2>
+            <div class="x-seg" id="loopSeg" role="group" aria-label="参数环">
+              <button class="on" data-loop="pos">位置环</button><button data-loop="spd">速度环</button>
+            </div>
+          </div>
+          <div class="x-plist" id="params"></div>
+          <div class="x-panel-f">
+            <div class="x-pending" id="pending">参数与设备一致</div>
+            <p class="x-lock" id="lock" hidden>当前状态不允许写入</p>
+            <button class="x-btn x-btn--pri x-btn--lg x-send" id="sendSel">下发 <span class="x-kbd">Ctrl+Enter</span></button>
+            <div class="x-ghosts">
+              <button class="x-btn x-send" id="sendAll">整组下发</button>
+              <button class="x-btn" id="readBack">回读</button>
+            </div>
+          </div>
+        </aside>
+
+        <main class="x-main x-off" data-pg="gyro">
+          <div class="x-bar"><h1>陀螺仪</h1></div>
+          <div class="x-ros">
+            <div class="x-card x-ro"><p>角速度 X</p><b id="gX">0<small>°/s</small></b></div>
+            <div class="x-card x-ro"><p>角速度 Y</p><b id="gY">0<small>°/s</small></b></div>
+            <div class="x-card x-ro x-ro--act"><p>角速度 Z</p><b id="gZ">0<small>°/s</small></b></div>
+          </div>
+          <section class="x-card x-chart">
+            <div class="x-chart-h"><div class="x-leg"><span style="--c:var(--ac)">Z 轴实测</span><span style="--c:var(--tgt);--s:dashed">参考</span></div></div>
+            <div class="x-plots"><div class="x-plot"><canvas id="c2" aria-label="Z 轴角速度实时曲线"></canvas></div></div>
+          </section>
+        </main>
+        <aside class="x-panel x-off" data-pg="gyro">
+          <div class="x-panel-h"><h2>陀螺仪 <small>MPU6050</small></h2></div>
+          <div class="x-plist">
+            <div class="x-card x-cal">
+              <span class="x-pname">零偏校准</span>
+              <p>保持小车静止，校准约 3 秒。</p>
+              <div class="x-cal-r x-mono" id="calRes" hidden></div>
+              <button class="x-btn x-btn--pri x-btn--lg" id="calBtn">开始零偏校准</button>
+            </div>
+            <div class="x-prow">
+              <div class="x-prow-h"><span class="x-pname">滤波</span></div>
+              <div class="x-seg" id="filtSeg" role="group" aria-label="滤波方式">
+                <button class="on">一阶互补</button><button>二阶低通</button><button>无滤波</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <main class="x-main x-off" data-pg="car">
+          <div class="x-bar"><h1>整车</h1></div>
+          <div class="x-ros">
+            <div class="x-card x-ro x-ro--act"><p>速度</p><b>0.42<small>m/s</small></b></div>
+            <div class="x-card x-ro"><p>行驶距离</p><b>3.18<small>m</small></b></div>
+            <div class="x-card x-ro"><p>航向</p><b>12.5<small>°</small></b></div>
+          </div>
+          <section class="x-card x-chart">
+            <div class="x-chart-h"><div class="x-leg"><span style="--c:var(--ac)">实际速度 · cm/s</span><span style="--c:var(--tgt);--s:dashed">目标速度</span></div></div>
+            <div class="x-plots"><div class="x-plot"><canvas id="c3" aria-label="整车速度实时曲线"></canvas></div></div>
+          </section>
+        </main>
+        <aside class="x-panel x-off" data-pg="car">
+          <div class="x-panel-h"><h2>整车参数</h2></div>
+          <div class="x-plist" id="carParams">
+            <div class="x-prow" data-step="0.1"><div class="x-prow-h"><span class="x-pname">重心偏移</span><span class="x-grow"></span><span class="x-mono">mm</span></div>
+              <div class="x-step"><button aria-label="减小">−</button><input class="x-num" value="1.5" aria-label="重心偏移" /><button aria-label="增大">+</button></div></div>
+            <div class="x-prow" data-step="0.05"><div class="x-prow-h"><span class="x-pname">目标速度</span><span class="x-grow"></span><span class="x-mono">m/s</span></div>
+              <div class="x-step"><button aria-label="减小">−</button><input class="x-num" value="0.50" aria-label="目标速度" /><button aria-label="增大">+</button></div></div>
+            <div class="x-prow" data-step="0.1"><div class="x-prow-h"><span class="x-pname">加速度限制</span><span class="x-grow"></span><span class="x-mono">m/s²</span></div>
+              <div class="x-step"><button aria-label="减小">−</button><input class="x-num" value="1.2" aria-label="加速度限制" /><button aria-label="增大">+</button></div></div>
+          </div>
+          <div class="x-panel-f"><button class="x-btn x-btn--pri x-btn--lg x-send" id="carSend">下发</button></div>
+        </aside>
+
+        <div class="x-mask" id="mask">
+          <div class="x-modal" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+            <div class="x-modal-h"><h3 id="mTitle">整组下发确认</h3><button class="x-btn" id="mClose">关闭</button></div>
+            <div class="x-modal-b" id="mBody"></div>
+            <div class="x-modal-f" id="mFoot"></div>
+          </div>
+        </div>
+        <div class="x-toasts" id="toasts"></div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var app = document.getElementById("app");
+        var $ = function (id) { return document.getElementById(id); };
+
+        /* ---------- toast ---------- */
+        function toast(msg, color) {
+          var t = document.createElement("div");
+          t.className = "x-toast";
+          if (color) t.style.setProperty("--c", "var(--" + color + ")");
+          t.textContent = msg;
+          $("toasts").appendChild(t);
+          setTimeout(function () { t.remove(); }, 2600);
+        }
+
+        /* ---------- theme / accent ---------- */
+        $("themeBtn").onclick = function () {
+          var dark = app.dataset.theme !== "dark";
+          app.dataset.theme = dark ? "dark" : "light";
+          this.title = dark ? "切换浅色" : "切换深色"; this.setAttribute("aria-label", this.title);
+        };
+        function seg(id, fn) {
+          var bs = $(id).querySelectorAll("button");
+          bs.forEach(function (b) { b.onclick = function () { bs.forEach(function (o) { o.classList.toggle("on", o === b); }); fn(b); }; });
+        }
+        var focus = 0;
+        seg("viewSeg", function (b) { app.dataset.view = b.dataset.view; if (b.dataset.view !== "both") focus = +b.dataset.view; });
+        seg("loopSeg", function (b) { app.dataset.loop = b.dataset.loop; });
+        $("devSel").onchange = function () { toast("风格稿暂未实现"); this.selectedIndex = 0; };
+        document.addEventListener("click", function (e) {
+          var pop = document.querySelector(".x-pop");
+          if (pop.open && !pop.contains(e.target)) pop.open = false;
+        });
+        document.querySelectorAll(".x-sw button").forEach(function (b) {
+          b.onclick = function () {
+            app.dataset.accent = b.dataset.accent;
+            document.querySelectorAll(".x-sw button").forEach(function (o) { o.classList.toggle("on", o === b); });
+          };
+        });
+
+        /* ---------- sidebar ---------- */
+        document.querySelectorAll(".x-nav").forEach(function (n) {
+          var PG = { "电机 PID": "pid", "陀螺仪": "gyro", "整车": "car" }[n.title];
+          n.onclick = function () {
+            if (n.classList.contains("on")) return;
+            if (!PG) { toast("风格稿暂未实现"); return; }
+            document.querySelectorAll(".x-nav").forEach(function (o) { o.classList.toggle("on", o === n); });
+            document.querySelectorAll("[data-pg]").forEach(function (el) { el.classList.toggle("x-off", el.dataset.pg !== PG); });
+          };
+        });
+
+        /* ---------- device state ---------- */
+        var STATE_COLOR = { "已连接空闲": "ok", "运行中": "ac", "标定中": "warn", "故障": "err" };
+        function writable() { var s = $("stateSel").value; return s !== "标定中" && s !== "故障"; }
+        function applyState() {
+          var s = $("stateSel").value;
+          $("stateBadge").style.setProperty("--sc", "var(--" + STATE_COLOR[s] + ")");
+          document.querySelectorAll(".x-send").forEach(function (b) {
+            b.disabled = !writable();
+            b.title = writable() ? "" : "当前状态不允许写入";
+          });
+          $("lock").hidden = writable();
+        }
+        $("stateSel").onchange = function () { applyState(); toast("设备状态：" + this.value, STATE_COLOR[this.value]); };
+        applyState();
+
+        /* ---------- params ---------- */
+        var groups = [
+          { name: "位置环", key: "pos", items: [["Kp", 2.40], ["Ki", 0.05], ["Kd", 0.80]] },
+          { name: "速度环", key: "spd", items: [["Kp", 0.85], ["Ki", 0.12], ["Kd", 0.00]] }
+        ];
+        var params = [];
+        var RAM = '<span class="x-ram" title="仅RAM：断电后恢复固件默认值" aria-label="仅RAM"><svg class="x-ic" viewBox="0 0 16 16"><rect x="3" y="4" width="10" height="8" rx="1.5" /><path d="M5.5 4V2.5M8 4V2.5M10.5 4V2.5M5.5 13.5V12M8 13.5V12M10.5 13.5V12" /></svg></span>';
+        groups.forEach(function (g) {
+          var box = document.createElement("div");
+          box.className = "x-group"; box.dataset.g = g.key;
+          g.items.forEach(function (it) {
+            var p = { id: g.key + "-" + it[0], key: g.key, label: g.name + " " + it[0], dev: it[1], val: it[1] };
+            var row = document.createElement("div");
+            row.className = "x-prow";
+            row.innerHTML =
+              '<div class="x-prow-h"><span class="x-pname">' + it[0] + '</span><span class="x-dot"></span>' + RAM +
+              '<span class="x-pdev x-mono"></span></div>' +
+              '<div class="x-step"><button type="button" aria-label="' + p.label + ' 减小">−</button>' +
+              '<input class="x-num" type="number" step="0.01" aria-label="' + p.label + ' 数值" />' +
+              '<button type="button" aria-label="' + p.label + ' 增大">+</button></div>' +
+              '<input type="range" min="0" max="10" step="0.01" aria-label="' + p.label + ' 滑块" />' +
+              '<p class="x-err">超出范围 [0, 10]，下发时将被拒绝</p>';
+            p.row = row;
+            p.rng = row.querySelector("input[type=range]");
+            p.num = row.querySelector(".x-num");
+            p.devEl = row.querySelector(".x-pdev");
+            var sb = row.querySelectorAll(".x-step button");
+            sb[0].onclick = function () { setVal(p, p.val - 0.05); };
+            sb[1].onclick = function () { setVal(p, p.val + 0.05); };
+            p.rng.oninput = function () { p.val = +p.rng.value; p.num.value = p.val.toFixed(2); refresh(p); };
+            p.num.oninput = function () { p.val = parseFloat(p.num.value); if (isNaN(p.val)) p.val = 0; p.rng.value = Math.min(10, Math.max(0, p.val)); refresh(p); };
+            p.num.onblur = function () { p.num.value = (+p.val).toFixed(2); };
+            p.rng.value = p.val; p.num.value = p.val.toFixed(2);
+            box.appendChild(row);
+            params.push(p);
+          });
+          $("params").appendChild(box);
+        });
+        function setVal(p, v) { p.val = Math.round(v * 100) / 100; p.num.value = p.val.toFixed(2); p.rng.value = Math.min(10, Math.max(0, p.val)); refresh(p); }
+
+        function bad(p) { return p.val < 0 || p.val > 10; }
+        function dirty(p) { return Math.abs(p.val - p.dev) > 1e-9; }
+        function refresh(p) {
+          p.row.classList.toggle("is-bad", bad(p));
+          p.row.classList.toggle("is-dirty", dirty(p) && !bad(p));
+          p.devEl.textContent = "设备 " + p.dev.toFixed(2);
+          var n = params.filter(dirty).length, nb = params.filter(bad).length;
+          $("pending").innerHTML = n ? "待下发 <b>&nbsp;" + n + "&nbsp;</b> 项" + (nb ? '<span class="x-bad">· ' + nb + " 项无效</span>" : "") : "参数与设备一致";
+          $("loopSeg").querySelectorAll("button").forEach(function (b) {
+            b.classList.toggle("has-dirty", params.some(function (q) { return q.key === b.dataset.loop && dirty(q); }));
+          });
+        }
+        function commit(p) { p.dev = p.val; refresh(p); }
+
+        function sendSelected() {
+          if (!writable()) { toast("当前状态不允许写入", "err"); return; }
+          var sel = params.filter(dirty);
+          if (!sel.length) { toast("参数均已生效，无需下发"); return; }
+          var rej = sel.filter(bad), okl = sel.filter(function (p) { return !bad(p); });
+          okl.forEach(commit);
+          if (rej.length) toast("已下发 " + okl.length + " 项，" + rej.length + " 项超出范围被拒绝", "err");
+          else toast("已下发 " + okl.length + " 项，设备已确认", "ok");
+        }
+        $("sendSel").onclick = sendSelected;
+        $("readBack").onclick = function () {
+          params.forEach(function (p) { p.val = p.dev; p.rng.value = p.val; p.num.value = p.val.toFixed(2); refresh(p); });
+          toast("已从设备回读 6 项参数");
+        };
+        document.addEventListener("keydown", function (e) {
+          if (e.ctrlKey && e.key === "Enter") { e.preventDefault(); if (!$("mask").classList.contains("on")) sendSelected(); }
+          if (e.key === "Escape") closeModal();
+        });
+
+        /* ---------- batch modal ---------- */
+        var running = false, failed = [];
+        function closeModal() { if (!running) $("mask").classList.remove("on"); }
+        $("mClose").onclick = closeModal;
+        $("sendAll").onclick = function () {
+          if (!writable()) return;
+          $("mTitle").textContent = "整组下发确认";
+          var rows = params.map(function (p) {
+            var cls = bad(p) ? "bad" : dirty(p) ? "chg" : "";
+            return "<tr><td>" + p.label + '</td><td class="x-mono">' + p.dev.toFixed(2) +
+              '</td><td class="x-mono ' + cls + '">' + (+p.val).toFixed(2) + "</td></tr>";
+          }).join("");
+          $("mBody").innerHTML = '<table class="x-tbl"><thead><tr><th>参数名</th><th>原值</th><th>新值</th></tr></thead><tbody>' +
+            rows + "</tbody></table>";
+          $("mFoot").innerHTML = '<button class="x-btn" id="mCancel">取消</button><button class="x-btn x-btn--pri" id="mOk">确认下发 6 项</button>';
+          $("mCancel").onclick = closeModal;
+          $("mOk").onclick = function () { runBatch(params.map(function (_, i) { return i; }), true); };
+          $("mask").classList.add("on");
+        };
+
+        function runBatch(idx, first) {
+          $("mTitle").textContent = first ? "整组下发中…" : "重试失败项…";
+          $("mBody").innerHTML = '<ul class="x-prog">' + idx.map(function (i) {
+            return '<li data-i="' + i + '"><span class="ic"></span>' + params[i].label +
+              ' <span class="x-mono" style="color:var(--tx2)">→ ' + (+params[i].val).toFixed(2) + '</span><span class="rs">等待</span></li>';
+          }).join("") + '</ul><div class="x-banner" id="banner"></div>';
+          $("mFoot").innerHTML = '<button class="x-btn" id="mDone" disabled>完成</button>';
+          $("mDone").onclick = function () { running = false; closeModal(); };
+          running = true;
+          var lis = $("mBody").querySelectorAll("li"), k = 0, ok = 0;
+          failed = [];
+          function step() {
+            if (k > 0) {
+              var prev = lis[k - 1], p = params[idx[k - 1]];
+              var fail = (first && k === 4) || bad(p);
+              prev.className = fail ? "fail" : "ok";
+              prev.querySelector(".ic").textContent = fail ? "×" : "✓";
+              prev.querySelector(".rs").textContent = fail ? (bad(p) ? "超出范围" : "状态不允许") : "成功";
+              if (fail) { failed.push(idx[k - 1]); return finish(ok, idx.length - k); }
+              commit(p); ok++;
+            }
+            if (k === lis.length) return finish(ok, 0);
+            lis[k].className = "run";
+            lis[k].querySelector(".rs").textContent = "发送中";
+            k++;
+            setTimeout(step, 200);
+          }
+          step();
+        }
+        function finish(ok, unsent) {
+          running = false;
+          $("mDone").disabled = false;
+          var b = $("banner");
+          b.classList.add("on");
+          if (failed.length) {
+            $("mTitle").textContent = "下发已中止";
+            b.innerHTML = "<span>部分生效：" + ok + " 项成功，" + failed.length + " 项失败，" + unsent + " 项未发送</span>" +
+              '<button class="x-btn x-btn--pri" id="retry">仅重试失败项</button>';
+            $("retry").onclick = function () {
+              if (!writable()) { toast("当前状态不允许写入", "err"); return; }
+              runBatch(failed.slice(), false);
+            };
+            toast("部分生效：" + ok + " 项成功，" + failed.length + " 项失败", "warn");
+          } else {
+            $("mTitle").textContent = "下发完成";
+            b.classList.add("ok");
+            b.innerHTML = "<span>全部生效：" + ok + " 项成功</span>";
+            toast(ok + " 项参数已生效", "ok");
+          }
+        }
+
+        /* ---------- charts ---------- */
+        var N = 360, paused = false, t = 0;
+        var charts = [
+          { cv: $("c0"), unit: "°", lim: 45, min: -60, max: 60, amp: 30, f: 0.011, noise: 1.2, dec: 2, tgt: [], act: [], spk: [], next: 160 },
+          { cv: $("c1"), unit: "rpm", lim: 900, min: 0, max: 1200, amp: 280, f: 0.007, noise: 18, dec: 0, base: 520, tgt: [], act: [], spk: [], next: 300 }
+        ];
+        function sample(c) {
+          var base = c.base || 0;
+          var target = base + c.amp * Math.sin(t * c.f) + c.amp * 0.35 * Math.sin(t * c.f * 2.7);
+          var lagT = t - 14;
+          var actual = base + c.amp * 0.96 * Math.sin(lagT * c.f) + c.amp * 0.33 * Math.sin(lagT * c.f * 2.7) + (Math.random() - 0.5) * 2 * c.noise;
+          var spike = false;
+          if (--c.next <= 0) { c.spkLeft = 6; c.next = 260 + Math.random() * 260; }
+          if (c.spkLeft > 0) { var h = [0.4, 0.8, 1, 0.9, 0.55, 0.25][6 - c.spkLeft]; actual = c.lim + (c.lim - base) * 0.25 * h + (actual - base) * 0.1; c.spkLeft--; }
+          if (actual > c.lim || actual < (c.base ? 0 : -c.lim)) spike = true;
+          c.tgt.push(target); c.act.push(actual); c.spk.push(spike);
+          if (c.tgt.length > N) { c.tgt.shift(); c.act.shift(); c.spk.shift(); }
+        }
+        function draw(c) {
+          var cv = c.cv, dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+          if (!w || !h) return;
+          if (cv.width !== w * dpr || cv.height !== h * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+          var x = cv.getContext("2d"), cs = getComputedStyle(app);
+          var col = function (n) { return cs.getPropertyValue(n).trim(); };
+          x.setTransform(dpr, 0, 0, dpr, 0, 0);
+          x.clearRect(0, 0, w, h);
+          var L = 44, R = 16, T = app.dataset.view === "both" ? 22 : 12, B = 24, pw = w - L - R, ph = h - T - B;
+          var Y = function (v) { return T + ph * (1 - (v - c.min) / (c.max - c.min)); };
+          var X = function (i) { return L + pw * i / (N - 1); };
+          x.font = "11px " + col("--mono"); x.textBaseline = "middle"; x.textAlign = "right";
+          for (var g = 0; g <= 4; g++) {
+            var v = c.min + (c.max - c.min) * g / 4, yy = Y(v);
+            x.strokeStyle = col("--grid"); x.lineWidth = 1; x.beginPath(); x.moveTo(L, yy + .5); x.lineTo(w - R, yy + .5); x.stroke();
+            x.fillStyle = col("--tx3"); x.fillText(v.toFixed(0), L - 8, yy);
+          }
+          x.textAlign = "center"; x.textBaseline = "top";
+          for (var s = 0; s <= 6; s++) x.fillText("-" + ((6 - s) * 1.25).toFixed(1) + "s", L + pw * s / 6, h - B + 6);
+          // limit line
+          var lims = c.base ? [c.lim] : [c.lim, -c.lim];
+          x.setLineDash([3, 4]); x.strokeStyle = col("--err"); x.globalAlpha = .45;
+          lims.forEach(function (lv) { x.beginPath(); x.moveTo(L, Y(lv)); x.lineTo(w - R, Y(lv)); x.stroke(); });
+          x.setLineDash([]); x.globalAlpha = 1;
+          var off = N - c.tgt.length;
+          function line(arr, color, width, dash) {
+            x.setLineDash(dash || []); x.strokeStyle = color; x.lineWidth = width; x.lineJoin = "round"; x.lineCap = "round"; x.beginPath();
+            arr.forEach(function (v, i) { i ? x.lineTo(X(i + off), Y(v)) : x.moveTo(X(i + off), Y(v)); });
+            x.stroke(); x.setLineDash([]);
+          }
+          // actual wash
+          var ac = col("--ac");
+          var grad = x.createLinearGradient(0, T, 0, T + ph);
+          grad.addColorStop(0, ac + "26"); grad.addColorStop(1, ac + "00");
+          x.fillStyle = grad; x.beginPath();
+          c.act.forEach(function (v, i) { i ? x.lineTo(X(i + off), Y(v)) : x.moveTo(X(i + off), Y(v)); });
+          x.lineTo(X(N - 1), T + ph); x.lineTo(X(off), T + ph); x.closePath(); x.fill();
+          line(c.tgt, col("--tgt"), 1.25, [4, 4]);
+          line(c.act, ac, 2);
+          // 越界 segments in soft red, with a small marker
+          var er = col("--err");
+          x.strokeStyle = er; x.lineWidth = 2.25;
+          for (var i = 1; i < c.act.length; i++) {
+            if (c.spk[i] || c.spk[i - 1]) { x.beginPath(); x.moveTo(X(i - 1 + off), Y(c.act[i - 1])); x.lineTo(X(i + off), Y(c.act[i])); x.stroke(); }
+            if (c.spk[i] && !c.spk[i - 1]) {
+              var j = i; while (j + 1 < c.act.length && c.spk[j + 1] && c.act[j + 1] >= c.act[j]) j++;
+              var px = X(j + off), py = Y(c.act[j]);
+              x.fillStyle = col("--panel"); x.beginPath(); x.arc(px, py, 4, 0, 7); x.fill();
+              x.lineWidth = 1.75; x.beginPath(); x.arc(px, py, 4, 0, 7); x.stroke(); x.lineWidth = 2.25;
+              x.font = "500 11px " + col("--ui"); x.fillStyle = col("--err-tx");
+              x.textAlign = "left"; x.textBaseline = "bottom";
+              x.fillText("越界", Math.min(px + 7, w - R - 26), Math.max(T + 12, py - 5));
+              x.font = "11px " + col("--mono");
+            }
+          }
+          var last = c.act[c.act.length - 1];
+          if (last !== undefined) {
+            x.fillStyle = ac; x.beginPath(); x.arc(X(N - 1), Y(last), 3.5, 0, 7); x.fill();
+          }
+        }
+        function readout() {
+          var c = charts[focus], n = c.act.length;
+          if (!n) return;
+          var a = c.act[n - 1], tg = c.tgt[n - 1], u = "<small>" + c.unit + "</small>";
+          $("roT").innerHTML = tg.toFixed(c.dec) + u;
+          $("roA").innerHTML = a.toFixed(c.dec) + u;
+          $("roE").innerHTML = (a - tg >= 0 ? "+" : "−") + Math.abs(a - tg).toFixed(c.dec) + u;
+          $("roActCard").classList.toggle("is-over", c.spk[n - 1]);
+          var cnt = 0, list = app.dataset.view === "both" ? charts : [c];
+          list.forEach(function (k) { for (var i = 1; i < k.spk.length; i++) if (k.spk[i] && !k.spk[i - 1]) cnt++; });
+          $("spk").textContent = cnt ? "越界 " + cnt + " 次 · 已标记" : "";
+        }
+        charts.push(
+          { cv: $("c2"), unit: "°/s", lim: 45, min: -60, max: 60, amp: 22, f: 0.018, noise: 2.5, dec: 2, tgt: [], act: [], spk: [], next: 220 },
+          { cv: $("c3"), unit: "cm/s", lim: 60, min: 0, max: 80, amp: 6, f: 0.012, noise: 1.2, dec: 0, base: 42, tgt: [], act: [], spk: [], next: 400 }
+        );
+        setInterval(function () {
+          var z = charts[2].act[charts[2].act.length - 1] || 0, u = "<small>°/s</small>";
+          $("gX").innerHTML = ((Math.random() - 0.5) * 1.6).toFixed(2) + u;
+          $("gY").innerHTML = ((Math.random() - 0.5) * 1.6).toFixed(2) + u;
+          $("gZ").innerHTML = z.toFixed(2) + u;
+        }, 150);
+        seg("filtSeg", function (b) { toast("滤波：" + b.textContent); });
+        $("calBtn").onclick = function () {
+          var btn = this, prev = $("stateSel").value, r = $("calRes");
+          $("stateSel").value = "标定中"; applyState(); btn.disabled = true;
+          r.hidden = false; r.textContent = "校准中…";
+          setTimeout(function () {
+            r.innerHTML = "X 0.012 · Y -0.008 · Z 0.004 °/s<br><span class=\"x-pill\">已写入 Flash</span>";
+            $("stateSel").value = prev; applyState(); btn.disabled = false;
+            toast("零偏校准完成，已写入 Flash", "ok");
+          }, 3000);
+        };
+        document.querySelectorAll("#carParams .x-prow").forEach(function (row) {
+          var st = +row.dataset.step, inp = row.querySelector(".x-num"), bs = row.querySelectorAll(".x-step button"), dec = st < 0.1 ? 2 : 1;
+          bs[0].onclick = function () { inp.value = (parseFloat(inp.value) - st).toFixed(dec); };
+          bs[1].onclick = function () { inp.value = (parseFloat(inp.value) + st).toFixed(dec); };
+        });
+        $("carSend").onclick = function () {
+          if (!writable()) { toast("当前状态不允许写入", "err"); return; }
+          toast("已下发 3 项整车参数", "ok");
+        };
+        for (var i = 0; i < N; i++) { t++; charts.forEach(sample); }
+        var frames = 0, lastSec = performance.now();
+        function loop(now) {
+          if (!paused) { t++; charts.forEach(sample); }
+          charts.forEach(draw);
+          if (frames % 6 === 0) readout();
+          frames++;
+          if (now - lastSec > 1000) {
+            var fps = Math.round(frames * 1000 / (now - lastSec));
+            $("stats").textContent = (paused ? 0 : 47 + Math.round(Math.random() * 2)) + " 样本/s · " + Math.min(60, fps) + " FPS";
+            frames = 0; lastSec = now;
+          }
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+        $("pauseBtn").onclick = function () {
+          paused = !paused;
+          this.textContent = paused ? "继续" : "暂停";
+          this.classList.toggle("x-btn--pri", paused);
+        };
+      })();
+    </script>
+  </body>
+</html>

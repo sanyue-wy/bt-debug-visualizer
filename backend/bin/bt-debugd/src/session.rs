@@ -1,0 +1,131 @@
+//! Device session: owns the transport behind `Box<dyn BluetoothTransport>` and the state
+//! machine. Business code above this module never names SPP or mock (AC-04).
+
+use crate::pipeline::PipelineCmd;
+use device::{DeviceState, StateMachine};
+use errors::{ErrorDef, lookup};
+use transport::{BluetoothTransport, TransportError, TransportEvent};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Default)]
+pub struct DeviceRuntime {
+    transport: Option<Box<dyn BluetoothTransport>>,
+    pub link_connected: bool,
+    pub link_name: String,
+    pub sm: StateMachine,
+}
+
+impl DeviceRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach and connect a transport. Callbacks feed the byte pipeline.
+    pub fn connect(
+        &mut self,
+        mut transport: Box<dyn BluetoothTransport>,
+        tx: UnboundedSender<PipelineCmd>,
+    ) -> Result<(), TransportError> {
+        let data_tx = tx.clone();
+        transport.on_data(Box::new(move |chunk| {
+            let _ = data_tx.send(PipelineCmd::Bytes(chunk.to_vec()));
+        }));
+        let state_tx = tx;
+        transport.on_state(Box::new(move |event| {
+            let _ = state_tx.send(PipelineCmd::Link(event));
+        }));
+        self.link_name = transport.name().to_string();
+        transport.connect()?;
+        self.link_connected = true;
+        self.transport = Some(transport);
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self) {
+        if let Some(mut t) = self.transport.take() {
+            t.disconnect();
+        }
+        self.link_connected = false;
+        self.sm.on_link_lost();
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        match self.transport.as_mut() {
+            Some(t) => t.write(bytes),
+            None => Err(TransportError::NotConnected),
+        }
+    }
+
+    pub fn on_link_event(&mut self, event: &TransportEvent) {
+        match event {
+            TransportEvent::Connected => self.link_connected = true,
+            TransportEvent::Disconnected | TransportEvent::Error(_) => {
+                self.link_connected = false;
+                self.sm.on_link_lost();
+            }
+        }
+    }
+
+    pub fn state(&self) -> DeviceState {
+        self.sm.state()
+    }
+
+    pub fn attach_not_connected(&mut self, transport: Box<dyn BluetoothTransport>) {
+        self.link_name = transport.name().to_string();
+        self.transport = Some(transport);
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.link_connected
+    }
+}
+
+/// Structured link error for the WS/CLI layers.
+pub fn link_error_info(code: u16) -> &'static ErrorDef {
+    lookup(code).expect("link codes are in ERROR_TABLE")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+        use std::time::Duration;
+    use transport::{BluetoothTransport, MockConfig, MockTransport};
+
+    #[tokio::test]
+    async fn mock_session_reaches_pipeline_through_trait_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stream.bin");
+        // One valid framed payload: "hi".
+        std::fs::write(&file, framing::encode(b"hi").unwrap()).unwrap();
+
+        let mut cfg = MockConfig::new(file);
+        cfg.chunk_size = 3;
+        cfg.chunk_delay = Duration::from_millis(1);
+        let transport: Box<dyn BluetoothTransport> = Box::new(MockTransport::new(cfg));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut rt = DeviceRuntime::new();
+        rt.connect(transport, tx).unwrap();
+        assert!(rt.is_connected());
+
+        let mut got = Vec::new();
+        while let Some(cmd) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.ok().flatten() {
+            if let PipelineCmd::Bytes(b) = cmd {
+                got.extend_from_slice(&b);
+                if got.len() >= framing::encode(b"hi").unwrap().len() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(got, framing::encode(b"hi").unwrap(), "mock bytes must reach the pipeline unchanged");
+        rt.disconnect();
+        assert!(!rt.is_connected());
+    }
+
+    #[test]
+    fn write_without_transport_is_rejected() {
+        let mut rt = DeviceRuntime::new();
+        assert_eq!(rt.write(b"x").unwrap_err().code(), errors::NOT_CONNECTED);
+    }
+
+}

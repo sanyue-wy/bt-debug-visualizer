@@ -1,0 +1,12 @@
+[package]
+name = "validate"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+errors = { path = "../errors" }
+pdef = { path = "../pdef" }
+gate = { path = "../gate" }
+device = { path = "../device" }
+protocol = { path = "../protocol" }

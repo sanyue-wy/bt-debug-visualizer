@@ -1,0 +1,1155 @@
+//! HTTP + WebSocket server, loopback only (R34, AC-39).
+//!
+//! Routes:
+//! - `GET /`            index (sets an HttpOnly token cookie so asset requests authenticate)
+//! - `GET /health`      liveness + device state (loopback only)
+//! - `GET /metrics`     RSS / queues / frame counters for AC-23 (loopback only)
+//! - `POST /api/shutdown` graceful stop from the CLI
+//! - `GET /api/param/read?id=…`, `POST /api/param/write`  CLI read/write against the running host
+//! - `POST /api/replay`  replay captured frames (bytes or structured L2) into the byte entry (AC-33)
+//! - `GET /api/logs/files`, `POST /api/logs/export`, `GET /api/logs/debug`,
+//!   `POST /api/logs/debug/save`  persistent-log export / debug-ring snapshot (AC-28, AC-29)
+//! - `GET /ws?token=…`  realtime channel (token + Origin whitelist)
+//! - everything else    static files from the frontend dist directory
+//!
+//! The debug byte entry (V17, AC-31) is `{"type":"debug.inject","hex":"…"}` on the WS.
+
+use crate::configmap;
+use crate::host::{self, HostHandle};
+use crate::metrics::{Metrics, MetricsSnapshot};
+use crate::pipeline::{self, Pipeline, PipelineCmd, ServerEvent};
+use crate::security;
+use crate::session::DeviceRuntime;
+use crate::settings::Performance;
+use logging::DebugBuffer;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Json, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use device::DeviceState;
+use errors::{ErrorDef, INJECTION_REJECTED, TOKEN_INVALID, lookup};
+use futures_util::{SinkExt, StreamExt};
+use pdef::ModelTable;
+use serde_json::json;
+use std::collections::BTreeMap;
+use session::Client;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tokio::sync::mpsc;
+use tower_http::services::{ServeDir, ServeFile};
+use transport::{BluetoothTransport, TransportError};
+
+/// How a link is (re)opened. Kept so the watchdog can reconnect without asking the UI again.
+#[derive(Clone)]
+pub enum LinkSpec {
+    Sim,
+    Spp(String),
+    Mock(PathBuf),
+}
+
+pub struct AppState {
+    pub token: String,
+    pub port: u16,
+    pub started: Instant,
+    pub metrics: Arc<Metrics>,
+    pub bus: broadcast::Sender<ServerEvent>,
+    pub pipeline_tx: mpsc::UnboundedSender<PipelineCmd>,
+    pub device: Arc<Mutex<DeviceRuntime>>,
+    pub config_dir: PathBuf,
+    pub dist_dir: PathBuf,
+    pub mock: bool,
+    /// Read-only gate rules (T7); loaded and seal-checked before the server starts.
+    pub gate: Arc<gate::Gate>,
+    pub shutdown_tx: mpsc::Sender<()>,
+    /// Request/response associator shared with the pipeline.
+    pub client: Arc<Client>,
+    /// Host actor: parameter-set orchestration and the WS command API.
+    pub host: HostHandle,
+    /// Parameter table (R22) — the UI's single source of truth.
+    pub table: Arc<ModelTable>,
+    /// Runtime-adjustable performance thresholds (R15).
+    pub perf: Arc<RwLock<Performance>>,
+    /// Last link selection, used by the reconnect watchdog.
+    pub link: Mutex<Option<LinkSpec>>,
+    /// Serialises reconnect attempts.
+    pub reconnect: tokio::sync::Mutex<()>,
+    /// In-memory debug ring (never written to persistent files automatically, AC-29).
+    pub debug: DebugBuffer,
+    /// Simulated-firmware options (`--sim …`, `docs/hw-validation.md`).
+    pub sim: host::SimOptions,
+    /// Sealed reason / telemetry display tables (`config/reason`, `config/telemetry`).
+    pub maps: Arc<configmap::Maps>,
+}
+
+impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        token: String,
+        port: u16,
+        config_dir: PathBuf,
+        dist_dir: PathBuf,
+        mock: bool,
+        gate: Arc<gate::Gate>,
+        table: ModelTable,
+        business: Vec<String>,
+        perf: Performance,
+        shutdown_tx: mpsc::Sender<()>,
+        debug: DebugBuffer,
+        sim: host::SimOptions,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<PipelineCmd>) {
+        let (bus, _) = broadcast::channel(2048);
+        let (pipeline_tx, pipeline_rx) = mpsc::unbounded_channel();
+        let metrics = Arc::new(Metrics::default());
+        let perf = Arc::new(RwLock::new(perf.clone()));
+        let client = Arc::new(Client::new(perf.read().unwrap().retry_policy(), false));
+        let device = Arc::new(Mutex::new(DeviceRuntime::new()));
+        let maps = Arc::new(configmap::Maps::load(&config_dir, &table.model));
+        let host = host::spawn(
+            client.clone(),
+            device.clone(),
+            bus.clone(),
+            metrics.clone(),
+            table.clone(),
+            gate.clone(),
+            config_dir.clone(),
+            table.model.clone(),
+            business,
+            perf.clone(),
+            maps.clone(),
+        );
+        let state = Arc::new(Self {
+            token,
+            port,
+            started: Instant::now(),
+            metrics,
+            bus,
+            pipeline_tx,
+            device,
+            config_dir,
+            dist_dir,
+            mock,
+            gate,
+            shutdown_tx,
+            client,
+            host,
+            table: Arc::new(table),
+            perf,
+            link: Mutex::new(None),
+            reconnect: tokio::sync::Mutex::new(()),
+            debug,
+            sim,
+            maps,
+        });
+        (state, pipeline_rx)
+    }
+
+    pub fn spawn_pipeline(&self, rx: mpsc::UnboundedReceiver<PipelineCmd>) -> tokio::task::JoinHandle<()> {
+        let pipeline = Pipeline::new(self.bus.clone(), self.metrics.clone(), self.client.clone(), self.host.clone());
+        tokio::spawn(pipeline::run(
+            rx,
+            pipeline,
+            self.bus.clone(),
+            self.device.clone(),
+            self.client.clone(),
+            self.host.clone(),
+        ))
+    }
+
+    /// Open a link and run HELLO. Stores the selection for the watchdog.
+    pub async fn connect_link(self: &Arc<Self>, spec: LinkSpec) -> Result<(), (u16, String)> {
+        *self.link.lock().unwrap() = Some(spec.clone());
+        let transport: Box<dyn BluetoothTransport> = match &spec {
+            LinkSpec::Sim => Box::new(transport::SimTransport::new(host::sim_config(&self.table, &self.sim))),
+            LinkSpec::Mock(path) => Box::new(transport::MockTransport::new(transport::MockConfig::new(path))),
+            LinkSpec::Spp(port) => Box::new(transport::SppTransport::new(port, transport::SerialParams::default())),
+        };
+        let name = transport.name().to_string();
+        open_link(self.clone(), transport)
+            .await
+            .map_err(|e| (e.code(), e.to_string()))?;
+        // The transport event is queued; HELLO may go out before the pipeline processes it.
+        self.client.set_link(true);
+        self.host.set_link(true);
+        tracing::info!(target: "audit", link = %name, "link opened; starting handshake");
+        match self.host.hello().await {
+            Ok(_status) => {
+                let _ = self.bus.send(ServerEvent::Notice {
+                    code: 1006,
+                    message: "L2 链路已建立（附录 A v1.2）",
+                    action: "HELLO 已完成，可读取参数",
+                });
+            }
+            Err(e) => {
+                tracing::error!(target: "audit", code = e.code, link = %name, "HELLO failed: {}", e.message);
+                let _ = self.bus.send(ServerEvent::Notice {
+                    code: e.code,
+                    message: "HELLO 失败，设备参数不可用",
+                    action: "检查固件协议版本与串口参数",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn disconnect_link(&self) {
+        *self.link.lock().unwrap() = None;
+        self.client.set_link(false);
+        self.host.set_link(false);
+        self.device.lock().unwrap().disconnect();
+        let _ = self.bus.send(ServerEvent::Link { connected: false, name: String::new() });
+    }
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let index = state.dist_dir.join("index.html");
+    let dist = state.dist_dir.clone();
+    let base = Router::new()
+        .route("/", get(index_handler))
+        .route("/health", get(health_handler))
+        .route("/metrics", get(metrics_handler))
+        .route("/api/shutdown", post(shutdown_handler))
+        .route("/api/param/read", get(api_read_param))
+        .route("/api/param/write", post(api_write_param))
+        .route("/api/replay", post(api_replay))
+        .route("/api/logs/files", get(api_logs_files))
+        .route("/api/logs/export", post(api_logs_export))
+        .route("/api/logs/debug", get(api_logs_debug))
+        .route("/api/logs/debug/save", post(api_logs_debug_save))
+        .route("/ws", get(ws_handler));
+    let base = if index.exists() {
+        base.fallback_service(ServeDir::new(&dist).fallback(ServeFile::new(index)))
+    } else {
+        base.fallback(not_found)
+    };
+    base.layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Authentication (R34)
+// ---------------------------------------------------------------------------
+
+fn query_param(uri: &axum::http::Uri, name: &str) -> Option<String> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find_map(|(k, v)| (k == "btdv_token").then(|| v.to_string()))
+}
+
+fn token_from(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<String> {
+    query_param(uri, "token").or_else(|| cookie_token(headers))
+}
+
+async fn auth_middleware(State(app): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/health" || path == "/metrics" {
+        return next.run(req).await;
+    }
+    let supplied = token_from(req.headers(), req.uri());
+    if matches!(&supplied, Some(t) if security::constant_time_eq(t, &app.token)) {
+        return next.run(req).await;
+    }
+    app.metrics.rejected_handshakes.fetch_add(1, Ordering::Relaxed);
+    let info = lookup(TOKEN_INVALID).unwrap();
+    tracing::error!(target: "audit", code = TOKEN_INVALID, layer = info.layer.label(), path = %path, "token invalid; connection refused");
+    (StatusCode::FORBIDDEN, Json(json!({ "code": TOKEN_INVALID, "message": info.meaning, "action": info.action }))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+fn index_html(app: &AppState) -> String {
+    if let Ok(html) = std::fs::read_to_string(app.dist_dir.join("index.html")) {
+        return html;
+    }
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>蓝牙调试上位机 · 后端已启动</title>
+<style>body{{font-family:system-ui,"Segoe UI",sans-serif;max-width:42rem;margin:4rem auto;padding:0 1rem;color:#123;line-height:1.7}}
+code{{background:#eef6f5;padding:.15rem .35rem;border-radius:.25rem}}</style>
+<h1>后端已启动</h1>
+<p>前端静态资源目录 <code>{dist}</code> 尚未构建。请在 <code>frontend/</code> 执行 <code>pnpm install &amp;&amp; pnpm build</code>，
+或使用 <code>--dist</code> 指向构建产物。</p>
+<p>后端仅监听 <code>127.0.0.1:{port}</code>，token 已写入运行时文件。</p>
+<p>调试字节入口：WebSocket <code>/ws?token=…</code>，发送 <code>{{"type":"debug.inject","hex":"…"}}</code>。</p>
+</html>"#,
+        dist = app.dist_dir.display(),
+        port = app.port
+    )
+}
+
+async fn index_handler(State(app): State<Arc<AppState>>) -> Response {
+    let mut resp = Html(index_html(&app)).into_response();
+    let cookie = format!("btdv_token={}; Path=/; HttpOnly; SameSite=Strict", app.token);
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+fn device_snapshot(app: &AppState) -> (String, DeviceState, String) {
+    let rt = app.device.lock().unwrap();
+    let link = if rt.is_connected() { "connected".to_string() } else { "disconnected".to_string() };
+    (link, rt.state(), rt.link_name.clone())
+}
+
+async fn health_handler(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return (StatusCode::FORBIDDEN, "loopback only").into_response();
+    }
+    let (link, state, name) = device_snapshot(&app);
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "port": app.port,
+        "uptime_s": app.started.elapsed().as_secs(),
+        "device": { "link": link, "state": state, "label": state.label(), "transport": name },
+        "mock": app.mock,
+    }))
+    .into_response()
+}
+
+fn metrics_json(app: &AppState) -> MetricsSnapshot {
+    let mut snap = app.metrics.snapshot(app.started);
+    let (link, state, _) = device_snapshot(app);
+    snap.device_link = link;
+    snap.device_state = state.as_str().to_string();
+    snap
+}
+
+async fn metrics_handler(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return (StatusCode::FORBIDDEN, "loopback only").into_response();
+    }
+    Json(metrics_json(&app)).into_response()
+}
+
+async fn shutdown_handler(
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return (StatusCode::FORBIDDEN, "loopback only").into_response();
+    }
+    tracing::info!(target: "audit", "shutdown requested via CLI/API");
+    let _ = app.shutdown_tx.send(()).await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+
+// ---------------------------------------------------------------------------
+// CLI / log admin endpoints (loopback + token already enforced by the middleware)
+// ---------------------------------------------------------------------------
+
+fn admin_error(status: StatusCode, code: u16, message: impl Into<String>) -> Response {
+    let info = lookup(code);
+    let (meaning, action) = info.map(|i| (i.meaning, i.action)).unwrap_or(("操作失败", "查看后端日志"));
+    let mut resp = Json(json!({
+        "ok": false,
+        "error": { "code": code, "message": message.into(), "meaning": meaning, "action": action }
+    }))
+    .into_response();
+    *resp.status_mut() = status;
+    resp
+}
+
+async fn api_read_param(
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return admin_error(StatusCode::FORBIDDEN, TOKEN_INVALID, "仅本机可调用");
+    }
+    let Some(id) = q.get("id").cloned().filter(|s| !s.is_empty()) else {
+        return admin_error(StatusCode::BAD_REQUEST, errors::INJECTION_REJECTED, "缺少 id");
+    };
+    match app.host.read_param(id).await {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => admin_error(StatusCode::BAD_REQUEST, e.code, e.message),
+    }
+}
+
+async fn api_write_param(
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return admin_error(StatusCode::FORBIDDEN, TOKEN_INVALID, "仅本机可调用");
+    }
+    let Some(id) = body.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+        return admin_error(StatusCode::BAD_REQUEST, errors::INJECTION_REJECTED, "缺少 id");
+    };
+    let Some(value) = body.get("value").and_then(|v| v.as_f64()) else {
+        return admin_error(StatusCode::BAD_REQUEST, errors::INJECTION_REJECTED, "缺少数值 value");
+    };
+    match app.host.write(id, value).await {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => admin_error(StatusCode::BAD_REQUEST, e.code, e.message),
+    }
+}
+
+/// Replay captured traffic: each entry is either raw COBS bytes (`{"hex": "…"}`) or a structured
+/// L2 message (`{"cmd":17,"seq":1,"payloadHex":"…"}`). Bytes go through the same byte entry as
+/// the UI (AC-31), so CRC/COBS/oversize errors are reproduced exactly (AC-33).
+async fn api_replay(
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return admin_error(StatusCode::FORBIDDEN, TOKEN_INVALID, "仅本机可调用");
+    }
+    let Some(frames) = body.get("frames").and_then(|v| v.as_array()) else {
+        return admin_error(StatusCode::BAD_REQUEST, errors::INJECTION_REJECTED, "缺少 frames 数组");
+    };
+    if frames.len() > 2000 {
+        return admin_error(StatusCode::BAD_REQUEST, errors::INJECTION_REJECTED, "单次最多 2000 帧");
+    }
+    let mut bytes_ok = 0usize;
+    let mut l2_ok = 0usize;
+    let mut errors_out = Vec::new();
+    for (i, frame) in frames.iter().enumerate() {
+        if let Some(hex) = frame.get("hex").and_then(|v| v.as_str()) {
+            match decode_hex(hex) {
+                Ok(bytes) => {
+                    Metrics::inc(&app.metrics.injections, 1);
+                    let _ = app.pipeline_tx.send(PipelineCmd::Injection(bytes));
+                    bytes_ok += 1;
+                }
+                Err(e) => errors_out.push(json!({ "index": i, "error": e })),
+            }
+            continue;
+        }
+        let cmd = frame.get("cmd").and_then(|v| v.as_u64());
+        let seq = frame.get("seq").and_then(|v| v.as_u64());
+        let payload_hex = frame.get("payloadHex").and_then(|v| v.as_str()).unwrap_or("");
+        match (cmd, seq) {
+            (Some(cmd), Some(seq)) if cmd <= 255 && seq <= 255 => {
+                let payload = if payload_hex.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    match decode_hex(payload_hex) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            errors_out.push(json!({ "index": i, "error": e }));
+                            continue;
+                        }
+                    }
+                };
+                let mut l2 = Vec::with_capacity(2 + payload.len());
+                l2.push(cmd as u8);
+                l2.push(seq as u8);
+                l2.extend_from_slice(&payload);
+                match framing::encode(&l2) {
+                    Ok(bytes) => {
+                        Metrics::inc(&app.metrics.injections, 1);
+                        let _ = app.pipeline_tx.send(PipelineCmd::Injection(bytes));
+                        l2_ok += 1;
+                    }
+                    Err(e) => errors_out.push(json!({ "index": i, "error": e.to_string() })),
+                }
+            }
+            _ => errors_out.push(json!({ "index": i, "error": "需要 hex 或 cmd/seq/payloadHex" })),
+        }
+    }
+    tracing::info!(target: "audit", bytes_ok, l2_ok, errors = errors_out.len(), "log replay injected");
+    Json(json!({ "ok": true, "data": { "bytes": bytes_ok, "structured": l2_ok, "errors": errors_out } }))
+        .into_response()
+}
+
+fn log_files(app: &AppState) -> Vec<(String, u64, u64)> {
+    let dir = app.config_dir.join("logs");
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let meta = entry.metadata().ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        out.push((name, size, modified));
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out
+}
+
+async fn api_logs_files(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return admin_error(StatusCode::FORBIDDEN, TOKEN_INVALID, "仅本机可调用");
+    }
+    let files: Vec<_> = log_files(&app)
+        .into_iter()
+        .map(|(name, size, modified)| json!({ "name": name, "sizeBytes": size, "modifiedAtMs": modified }))
+        .collect();
+    Json(json!({ "ok": true, "data": { "dir": app.config_dir.join("logs").display().to_string(), "files": files } }))
+        .into_response()
+}
+
+async fn api_logs_export(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return admin_error(StatusCode::FORBIDDEN, TOKEN_INVALID, "仅本机可调用");
+    }
+    // AC-29: debug saves are marked `nonpersistent` and must never enter an export archive.
+    let entries: Vec<store::ExportEntry> = log_files(&app)
+        .into_iter()
+        .filter(|(name, _, _)| !name.contains("nonpersistent"))
+        .map(|(name, _, _)| store::ExportEntry {
+            name_in_zip: format!("logs/{name}"),
+            source: app.config_dir.join("logs").join(name),
+        })
+        .collect();
+    if entries.is_empty() {
+        return admin_error(StatusCode::BAD_REQUEST, errors::STORE_ARCHIVE_FAILED, "没有可导出的持久日志");
+    }
+    let ts = now_ms();
+    let dest = app.config_dir.join("logs").join("exports").join(format!("logs_{ts}.zip"));
+    let count = entries.len();
+    let exported_at = format!("{ts}");
+    match store::export_zip(&dest, &entries, &exported_at, env!("CARGO_PKG_VERSION"), 0) {
+        Ok(manifest) => {
+            tracing::info!(target: "audit", files = count, path = %dest.display(), "persistent logs exported");
+            Json(json!({ "ok": true, "data": {
+                "path": dest.display().to_string(),
+                "files": count,
+                "manifestEntries": manifest.files.len(),
+            }}))
+            .into_response()
+        }
+        Err(e) => admin_error(StatusCode::INTERNAL_SERVER_ERROR, e.code(), e.to_string()),
+    }
+}
+
+async fn api_logs_debug(
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return admin_error(StatusCode::FORBIDDEN, TOKEN_INVALID, "仅本机可调用");
+    }
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).min(2000);
+    let all = app.debug.snapshot();
+    let total = all.len();
+    let tail = all.into_iter().skip(total.saturating_sub(limit)).collect::<Vec<_>>();
+    Json(json!({ "ok": true, "data": {
+        "total": total,
+        "capacity": app.debug.capacity(),
+        "records": tail.iter().map(|r| json!({
+            "tsMs": r.ts_ms, "tsText": r.ts_text, "level": r.level,
+            "target": r.target, "message": r.message,
+        })).collect::<Vec<_>>(),
+    }}))
+    .into_response()
+}
+
+async fn api_logs_debug_save(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
+    if !security::peer_is_loopback(&addr) {
+        return admin_error(StatusCode::FORBIDDEN, TOKEN_INVALID, "仅本机可调用");
+    }
+    let dir = app.config_dir.join("logs");
+    let path = dir.join(format!("debug_{}_snapshot.log", now_ms()));
+    match app.debug.save_as(&path) {
+        Ok(written) => {
+            tracing::info!(target: "audit", path = %written.display(), "debug log saved manually (nonpersistent)");
+            Json(json!({ "ok": true, "data": { "path": written.display().to_string() } })).into_response()
+        }
+        Err(e) => admin_error(StatusCode::INTERNAL_SERVER_ERROR, errors::STORE_WRITE_FAILED, e.to_string()),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "not found (frontend not built?)").into_response()
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    // Belt and braces: the middleware already checked the token; check both here as well so the
+    // WS handshake carries its own decision and separate log entry (R34, V27).
+    let supplied = q.get("token").cloned().or_else(|| cookie_token(&headers));
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if !security::peer_is_loopback(&addr) {
+        return reject(5002, "non-loopback peer");
+    }
+    match security::authorize_ws(supplied.as_deref(), origin, &app.token, app.port) {
+        Ok(()) => ws.on_upgrade(move |socket| client_loop(socket, app)),
+        Err((code, message)) => reject(code, message),
+    }
+}
+
+fn reject(code: u16, message: &str) -> Response {
+    let info = lookup(code).unwrap();
+    tracing::error!(target: "audit", code, layer = info.layer.label(), "{message}; connection refused");
+    (StatusCode::FORBIDDEN, Json(json!({ "code": code, "message": info.meaning, "action": info.action }))).into_response()
+}
+
+struct WsGuard(Arc<Metrics>);
+
+impl Drop for WsGuard {
+    fn drop(&mut self) {
+        self.0.ws_clients.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn client_loop(socket: WebSocket, app: Arc<AppState>) {
+    app.metrics.ws_clients.fetch_add(1, Ordering::Relaxed);
+    let _guard = WsGuard(app.metrics.clone());
+    let (mut sink, mut stream) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let mut bus = app.bus.subscribe();
+
+    let (link, state, name) = device_snapshot(&app);
+    let hello = json!({
+        "type": "hello",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": "l2-draft (TODO T3)",
+        "port": app.port,
+        "mock": app.mock,
+        "device": { "link": link, "state": state, "label": state.label(), "transport": name },
+        // Sealed display tables (R14): channel names/units and reason-code labels.
+        "telemetry": app.maps.telemetry.meta(),
+        "reasons": app.maps.reasons.entries(),
+    });
+    if sink.send(Message::Text(hello.to_string())).await.is_err() {
+        return;
+    }
+
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(text) = out_rx.recv() => {
+                    if sink.send(Message::Text(text)).await.is_err() { break; }
+                }
+                ev = bus.recv() => match ev {
+                    Ok(ev) => {
+                        if let Ok(text) = serde_json::to_string(&ev) {
+                            if sink.send(Message::Text(text)).await.is_err() { break; }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(dropped = n, "frontend is slow; telemetry batch dropped");
+                    }
+                    Err(_) => break,
+                },
+            }
+        }
+    });
+
+    while let Some(msg) = stream.next().await {
+        match msg {
+            Ok(Message::Text(text)) => {
+                app.metrics.ws_messages.fetch_add(1, Ordering::Relaxed);
+                handle_client_text(&text, &app, &out_tx);
+            }
+            // Protocol-level pings are answered by the WebSocket implementation.
+            Ok(Message::Ping(_)) => {}
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    writer.abort();
+}
+
+fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSender<String>) {
+    let msg: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            send_injection_error(out, &format!("JSON 解析失败: {e}"));
+            return;
+        }
+    };
+    let ty = msg.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let reply = Reply { out: out.clone(), rid: msg.get("rid").and_then(|v| v.as_u64()) };
+    match ty.as_str() {
+        "debug.inject" => {
+            let hex = msg.get("hex").and_then(|v| v.as_str()).unwrap_or("");
+            match decode_hex(hex) {
+                Ok(bytes) => {
+                    if app.pipeline_tx.send(PipelineCmd::Injection(bytes)).is_err() {
+                        send_injection_error(out, "字节管线不可用");
+                    }
+                }
+                Err(e) => send_injection_error(out, &e),
+            }
+        }
+        "debug.inject_l2" => {
+            // Structured entry (AC-31/AC-33): build `cmd|seq|payload`, then COBS+CRC like real traffic.
+            let (Some(cmd), Some(seq)) = (
+                msg.get("cmd").and_then(|v| v.as_u64()),
+                msg.get("seq").and_then(|v| v.as_u64()),
+            ) else {
+                reply.bad("debug.inject_l2", "缺少 cmd/seq");
+                return;
+            };
+            if cmd > 255 || seq > 255 {
+                reply.bad("debug.inject_l2", "cmd/seq 必须在 0–255");
+                return;
+            }
+            let payload_hex = msg.get("payloadHex").and_then(|v| v.as_str()).unwrap_or("");
+            let payload = if payload_hex.trim().is_empty() {
+                Vec::new()
+            } else {
+                match decode_hex(payload_hex) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        reply.bad("debug.inject_l2", &e);
+                        return;
+                    }
+                }
+            };
+            let mut l2 = vec![cmd as u8, seq as u8];
+            l2.extend_from_slice(&payload);
+            match framing::encode(&l2) {
+                Ok(bytes) => {
+                    if app.pipeline_tx.send(PipelineCmd::Injection(bytes.clone())).is_err() {
+                        send_injection_error(out, "字节管线不可用");
+                    } else {
+                        reply.ok("debug.inject_l2", json!({ "bytes": bytes.len() }));
+                    }
+                }
+                Err(e) => reply.bad("debug.inject_l2", &e.to_string()),
+            }
+        }
+        "debug.reset" => {
+            let _ = app.pipeline_tx.send(PipelineCmd::Reset);
+        }
+        "ping" => {
+            let _ = out.send(json!({ "type": "pong", "t": now_ms() }).to_string());
+        }
+        "config.table" => {
+            let table = app.table.clone();
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let data = json!({
+                    "model": table.model,
+                    "businessType": table.business_type,
+                    "params": table.params,
+                });
+                reply.ok("config.table", data);
+            });
+        }
+        "status" => spawn_host(app, reply.clone(), "status", |a| async move { a.host.status().await }),
+        "param.read_all" => spawn_host(app, reply.clone(), "param.read_all", |a| async move { a.host.read_all().await }),
+        "param.diff" => spawn_host(app, reply.clone(), "param.diff", |a| async move { a.host.diff().await }),
+        "pset.reset_local" => {
+            spawn_host(app, reply.clone(), "pset.reset_local", |a| async move { a.host.reset_local().await })
+        }
+        "pset.reconcile" => {
+            spawn_host(app, reply.clone(), "pset.reconcile", |a| async move { a.host.reconcile_version().await })
+        }
+        "flash.save" => spawn_host(app, reply.clone(), "flash.save", |a| async move { a.host.save_flash().await }),
+        "param.read" => {
+            let Some(id) = msg.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+                reply.bad("param.read", "缺少 id");
+                return;
+            };
+            spawn_host(app, reply.clone(), "param.read", move |a| async move { a.host.read_param(id).await });
+        }
+        "param.write" => {
+            let Some(id) = msg.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+                reply.bad("param.write", "缺少 id");
+                return;
+            };
+            let Some(value) = msg.get("value").and_then(|v| v.as_f64()) else {
+                reply.bad("param.write", "缺少数值 value");
+                return;
+            };
+            spawn_host(app, reply.clone(), "param.write", move |a| async move { a.host.write(id, value).await });
+        }
+        "param.write_group" => {
+            let group = msg.get("group").and_then(|v| v.as_str()).unwrap_or("group").to_string();
+            let Some(values) = msg.get("values").and_then(parse_value_map) else {
+                reply.bad("param.write_group", "values 必须是 {参数ID: 数值}");
+                return;
+            };
+            spawn_host(app, reply.clone(), "param.write_group", move |a| async move {
+                a.host.write_group(group, values).await
+            });
+        }
+        "param.apply_diff" => {
+            let Some(values) = msg.get("values").and_then(parse_value_map) else {
+                reply.bad("param.apply_diff", "values 必须是 {参数ID: 数值}");
+                return;
+            };
+            spawn_host(app, reply.clone(), "param.apply_diff", move |a| async move {
+                a.host.write_group("diff".into(), values).await
+            });
+        }
+        "param.adopt_device" => {
+            let ids: Vec<String> = msg
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            spawn_host(app, reply.clone(), "param.adopt_device", move |a| async move {
+                a.host.adopt_device(ids).await
+            });
+        }
+        "pset.create" => {
+            let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                reply.bad("pset.create", "名称不能为空");
+                return;
+            }
+            spawn_host(app, reply.clone(), "pset.create", move |a| async move { a.host.create_set(name).await });
+        }
+        "pset.rename" => {
+            let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                reply.bad("pset.rename", "名称不能为空");
+                return;
+            }
+            spawn_host(app, reply.clone(), "pset.rename", move |a| async move { a.host.rename_set(name).await });
+        }
+        "report_rate.set" => {
+            let Some(hz) = msg.get("hz").and_then(|v| v.as_u64()) else {
+                reply.bad("report_rate.set", "缺少 hz");
+                return;
+            };
+            let hz = hz as u8;
+            spawn_host(app, reply.clone(), "report_rate.set", move |a| async move { a.host.set_report_rate(hz).await });
+        }
+        "calib.zero" => {
+            let mask = msg.get("mask").and_then(|v| v.as_u64()).unwrap_or(0x07) as u8;
+            spawn_host(app, reply.clone(), "calib.zero", move |a| async move { a.host.zero_calib(mask).await });
+        }
+        "perf.get" => {
+            let perf = app.perf.read().unwrap().clone();
+            reply.ok("perf.get", json!(perf));
+        }
+        "perf.set" => {
+            let Some(data) = msg.get("data").cloned() else {
+                reply.bad("perf.set", "缺少 data");
+                return;
+            };
+            match serde_json::from_value::<Performance>(data) {
+                Ok(perf) => {
+                    let (perf, notes) = perf.sanitized();
+                    let config_dir = app.host.info().config_dir.clone();
+                    match crate::settings::save(&config_dir, &perf) {
+                        Ok(()) => {
+                            *app.perf.write().unwrap() = perf.clone();
+                            app.client.set_policy(perf.retry_policy());
+                            reply.ok("perf.set", json!({ "perf": perf, "notes": notes }));
+                        }
+                        Err(e) => reply.err(
+                            "perf.set",
+                            errors::STORE_WRITE_FAILED,
+                            format!("保存性能设置失败: {e}"),
+                        ),
+                    }
+                }
+                Err(e) => reply.bad("perf.set", &format!("字段不合法: {e}")),
+            }
+        }
+        "link.list_ports" => {
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                match tokio::task::spawn_blocking(transport::list_ports).await {
+                    Ok(Ok(ports)) => {
+                        let list: Vec<_> = ports
+                            .iter()
+                            .map(|p| json!({ "portName": p.port_name, "kind": p.kind, "product": p.product }))
+                            .collect();
+                        reply.ok("link.list_ports", json!(list));
+                    }
+                    Ok(Err(e)) => reply.err("link.list_ports", e.code(), e.to_string()),
+                    Err(e) => reply.err("link.list_ports", errors::PORT_OPEN_FAILED, e.to_string()),
+                }
+            });
+        }
+        "link.connect" => {
+            let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("sim").to_string();
+            let port = msg.get("port").and_then(|v| v.as_str()).map(str::to_string);
+            let file = msg.get("file").and_then(|v| v.as_str()).map(PathBuf::from);
+            let app = app.clone();
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let spec = match kind.as_str() {
+                    "sim" => LinkSpec::Sim,
+                    "mock" => match file {
+                        Some(path) => LinkSpec::Mock(path),
+                        None => {
+                            reply.bad("link.connect", "mock 模式需要 file");
+                            return;
+                        }
+                    },
+                    "com" => match port {
+                        Some(port) => LinkSpec::Spp(port),
+                        None => {
+                            reply.bad("link.connect", "com 模式需要 port");
+                            return;
+                        }
+                    },
+                    other => {
+                        reply.bad("link.connect", &format!("未知链路类型 {other}"));
+                        return;
+                    }
+                };
+                match app.connect_link(spec).await {
+                    Ok(()) => reply.ok("link.connect", json!({ "status": "connected" })),
+                    Err((code, message)) => reply.err("link.connect", code, message),
+                }
+            });
+        }
+        "link.disconnect" => {
+            app.disconnect_link();
+            reply.ok("link.disconnect", json!({ "status": "disconnected" }));
+        }
+        other => send_injection_error(out, &format!("未知消息类型: {other}")),
+    }
+}
+
+fn parse_value_map(v: &serde_json::Value) -> Option<BTreeMap<String, f64>> {
+    let obj = v.as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        out.insert(k.clone(), v.as_f64()?);
+    }
+    Some(out)
+}
+
+/// Run one host command off the WebSocket read loop and answer with a typed `result` frame.
+fn spawn_host<F, Fut>(app: &Arc<AppState>, reply: Reply, req: &'static str, f: F)
+where
+    F: FnOnce(Arc<AppState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<serde_json::Value, session::OpsError>> + Send,
+{
+    let app = app.clone();
+    tokio::spawn(async move {
+        match f(app).await {
+            Ok(data) => reply.ok(req, data),
+            Err(e) => reply.err(req, e.code, e.message),
+        }
+    });
+}
+
+/// One pending WS request. The reply echoes `rid` so concurrent commands cannot be mixed up.
+#[derive(Clone)]
+struct Reply {
+    out: mpsc::UnboundedSender<String>,
+    rid: Option<u64>,
+}
+
+impl Reply {
+    fn send(&self, mut value: serde_json::Value) {
+        if let (Some(rid), Some(obj)) = (self.rid, value.as_object_mut()) {
+            obj.insert("rid".into(), json!(rid));
+        }
+        let _ = self.out.send(value.to_string());
+    }
+
+    fn ok(&self, req: &str, data: serde_json::Value) {
+        self.send(json!({ "type": "result", "request": req, "ok": true, "data": data }));
+    }
+
+    fn err(&self, req: &str, code: u16, message: impl Into<String>) {
+        let info = lookup(code);
+        let (meaning, action) = match info {
+            Some(i) => (i.meaning, i.action),
+            None => ("操作失败", "查看后端日志"),
+        };
+        self.send(json!({
+            "type": "result",
+            "request": req,
+            "ok": false,
+            "error": { "code": code, "message": message.into(), "meaning": meaning, "action": action }
+        }));
+    }
+
+    fn bad(&self, req: &str, detail: &str) {
+        self.err(req, errors::INJECTION_REJECTED, detail);
+    }
+}
+
+fn send_injection_error(out: &mpsc::UnboundedSender<String>, detail: &str) {
+    let info: &'static ErrorDef = lookup(INJECTION_REJECTED).unwrap();
+    tracing::warn!(target: "audit", code = INJECTION_REJECTED, "{detail}");
+    let _ = out.send(
+        json!({ "type": "error", "code": INJECTION_REJECTED, "message": info.meaning, "detail": detail })
+            .to_string(),
+    );
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("hex 为空".into());
+    }
+    if s.len() % 2 != 0 {
+        return Err("hex 长度必须为偶数".into());
+    }
+    if s.len() > 16_384 {
+        return Err("单次注入不得超过 8192 字节".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        let byte = u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("非法 hex 字节: {}", &s[i..i + 2]))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Bind loopback only, refusing anything else before a socket exists (R34, AC-39).
+pub async fn bind_loopback(port: u16) -> Result<tokio::net::TcpListener, String> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("valid loopback address");
+    security::validate_bind_addr(addr.ip()).map_err(|(_, e)| e)?;
+    tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("bind {addr}: {e}"))
+}
+
+pub async fn run_server(listener: tokio::net::TcpListener, app: Router, mut shutdown: mpsc::Receiver<()>) -> std::io::Result<()> {
+    // Deliberately not `with_graceful_shutdown`: a browser tab keeps a WebSocket open, and
+    // graceful shutdown would wait for it forever, making `bt-debugd stop` hang. Dropping the
+    // serve future closes the listener and all connections (local single-user tool).
+    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>());
+    tokio::select! {
+        result = serve => result,
+        _ = shutdown.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+/// Used by AC-36: the frontend disconnecting must not affect the backend or the transport.
+/// Opening an SPP port can block for seconds, so it runs on a blocking thread, never a runtime
+/// worker (AGENT_PROMPT §1).
+pub async fn open_link(app: Arc<AppState>, transport: Box<dyn transport::BluetoothTransport>) -> Result<(), TransportError> {
+    tokio::task::spawn_blocking(move || {
+        let mut rt = app.device.lock().unwrap();
+        rt.connect(transport, app.pipeline_tx.clone())
+    })
+    .await
+    .map_err(|e| TransportError::OpenFailed(format!("join connect task: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_decoder_rejects_bad_input() {
+        assert_eq!(decode_hex("0a0b").unwrap(), vec![0x0a, 0x0b]);
+        assert!(decode_hex("abc").is_err());
+        assert!(decode_hex("zz").is_err());
+        assert!(decode_hex("").is_err());
+        assert!(decode_hex(&"00".repeat(8193)).is_err());
+    }
+
+    #[tokio::test]
+    async fn index_html_is_placeholder_without_dist() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let (app, _) = AppState::new(
+            "t".into(),
+            1234,
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            Arc::new(gate::Gate::from_rules(vec![])),
+            pdef::ModelTable { model: "test".into(), business_type: "test".into(), params: Vec::new() },
+            vec!["test".into()],
+            Performance::default(),
+            tx,
+            logging::DebugBuffer::new(16),
+            host::SimOptions::default(),
+        );
+        let html = index_html(&app);
+        assert!(html.contains("后端已启动"));
+        assert!(html.contains("127.0.0.1:1234"));
+    }
+}
+/// Link watchdog (R23, AC-22): the SPP port can stay silent after a disconnect, so a missing
+/// heartbeat for `linkLossTimeoutMs` counts as a lost link. Reconnects up to
+/// `reconnectAttempts` times, `reconnectIntervalMs` apart; then asks the user to reconnect.
+pub fn spawn_watchdog(app: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !app.client.is_link_up() {
+                continue;
+            }
+            let loss_ms = app.perf.read().map(|p| p.link_loss_timeout_ms).unwrap_or(3000);
+            if app.host.last_rx_age() < Duration::from_millis(loss_ms) {
+                continue;
+            }
+            let _guard = app.reconnect.lock().await;
+            // Re-check under the guard: a heartbeat may have arrived meanwhile.
+            if !app.client.is_link_up() || app.host.last_rx_age() < Duration::from_millis(loss_ms) {
+                continue;
+            }
+            tracing::warn!(target: "audit", code = 5006, "link loss detected by watchdog");
+            let _ = app.bus.send(ServerEvent::Notice {
+                code: 5006,
+                message: "超过 3 s 未收到设备数据，判定断联",
+                action: "等待自动重连，或检查模块供电与配对",
+            });
+            app.client.set_link(false);
+            app.host.set_link(false);
+            app.device.lock().unwrap().disconnect();
+            let _ = app.bus.send(ServerEvent::Link { connected: false, name: String::new() });
+
+            let Some(spec) = app.link.lock().unwrap().clone() else { continue };
+            let (attempts, interval) = app
+                .perf
+                .read()
+                .map(|p| (p.reconnect_attempts, p.reconnect_interval_ms))
+                .unwrap_or((3, 2000));
+            let mut ok = false;
+            for attempt in 1..=attempts {
+                tokio::time::sleep(Duration::from_millis(interval)).await;
+                tracing::info!(target: "audit", attempt, "reconnect attempt");
+                if app.connect_link(spec.clone()).await.is_ok() {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                let _ = app.bus.send(ServerEvent::Notice {
+                    code: 5006,
+                    message: "自动重连 3 次失败",
+                    action: "请检查模块后在界面手动连接",
+                });
+                *app.link.lock().unwrap() = None;
+            }
+        }
+    });
+}

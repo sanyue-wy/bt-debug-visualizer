@@ -1,0 +1,570 @@
+use super::*;
+use crate::assoc::RetryPolicy;
+use protocol::{
+    encode_get_response, encode_list_response, encode_set_response, ListItem, CMD_GET, CMD_HELLO,
+    CMD_LIST, CMD_PSET_VERSION, CMD_REPORT_RATE, CMD_SET, CMD_ZERO_CALIB,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+fn table() -> ModelTable {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../config.sample/pdef/HC-05/car_primary.json");
+    let text = std::fs::read_to_string(&path).expect("sample table");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    serde_json::from_value(v["payload"].clone()).expect("payload")
+}
+
+fn decode(wire: &[u8]) -> Frame {
+    let mut d = framing::Deframer::new();
+    let payload = d.push(wire).into_iter().next().unwrap().unwrap();
+    Frame::decode(&payload).unwrap()
+}
+
+struct Harness {
+    session: Session,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    frames: Arc<AtomicUsize>,
+}
+
+impl Harness {
+    /// `handler` receives each decoded request and returns the response frames to inject
+    /// (empty = no answer, which exercises the timeout path).
+    fn new(handler: impl Fn(&Frame) -> Vec<Frame> + Send + 'static) -> Self {
+        Self::new_dropping(handler, None)
+    }
+
+    /// Like `Harness::new`, but marks the link lost after `drop_after` request frames, which
+    /// simulates a cable pull in the middle of a group download (AC-26).
+    fn new_dropping(
+        handler: impl Fn(&Frame) -> Vec<Frame> + Send + 'static,
+        drop_after: Option<usize>,
+    ) -> Self {
+        Self::with_table(table(), handler, drop_after)
+    }
+
+    fn with_table(
+        table: ModelTable,
+        handler: impl Fn(&Frame) -> Vec<Frame> + Send + 'static,
+        drop_after: Option<usize>,
+    ) -> Self {
+        let policy = RetryPolicy { timeout: Duration::from_millis(20), max_attempts: 2 };
+        let client = Arc::new(Client::new(policy, false));
+        client.set_link(true);
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let c = client.clone();
+        let frames = Arc::new(AtomicUsize::new(0));
+        let count = frames.clone();
+        tokio::spawn(async move {
+            while let Some(wire) = rx.recv().await {
+                let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                let req = decode(&wire);
+                for resp in handler(&req) {
+                    c.on_frame(&resp);
+                }
+                if drop_after.is_some_and(|limit| n >= limit) {
+                    c.set_link(false);
+                }
+            }
+        });
+        let mut session = Session::new(client, table, None);
+        session.state = DeviceState::Idle;
+        Harness { session, tx, frames }
+    }
+
+    fn send(&self) -> impl FnMut(&[u8]) -> Result<(), String> + 'static {
+        let tx = self.tx.clone();
+        move |w: &[u8]| tx.send(w.to_vec()).map_err(|e| e.to_string())
+    }
+}
+
+fn hello_frame(req: &Frame) -> Vec<Frame> {
+    HelloInfo {
+        proto_ver: SUPPORTED_PROTO_VER,
+        state: DeviceState::Idle.report_value(),
+        uid: [0x11; 12],
+        fw_ver: 0x0102,
+        pset_ver: 3,
+        rate: 50,
+    }
+    .encode_frame(req.seq)
+    .map(|f| vec![f])
+    .unwrap_or_default()
+}
+
+/// In-memory device: SET stores, GET returns, version/rate writes are accepted.
+fn device_handler(
+    store: Arc<std::sync::Mutex<BTreeMap<String, f64>>>,
+    reject: Option<String>,
+) -> impl Fn(&Frame) -> Vec<Frame> + Send + 'static {
+    move |req| match req.cmd {
+        CMD_SET => {
+            let (id, value) = protocol::parse_set(&req.payload).expect("set payload");
+            if reject.as_deref() == Some(id.as_str()) {
+                return vec![Frame::response(CMD_SET, req.seq, ResultCode::UnsupportedParam, vec![]).unwrap()];
+            }
+            store.lock().unwrap().insert(id.as_str().to_string(), value.as_f64());
+            vec![Frame::response(CMD_SET, req.seq, ResultCode::Accepted, encode_set_response(&id, value)).unwrap()]
+        }
+        CMD_GET => {
+            let id = protocol::parse_get(&req.payload).unwrap();
+            let store = store.lock().unwrap();
+            match store.get(id.as_str()) {
+                Some(v) => {
+                    let value = Value::Float32(*v as f32);
+                    vec![Frame::response(
+                        CMD_GET,
+                        req.seq,
+                        ResultCode::Accepted,
+                        encode_get_response(&id, value),
+                    )
+                    .unwrap()]
+                }
+                None => vec![Frame::response(CMD_GET, req.seq, ResultCode::UnsupportedParam, vec![]).unwrap()],
+            }
+        }
+        CMD_PSET_VERSION => vec![Frame::response(CMD_PSET_VERSION, req.seq, ResultCode::Accepted, vec![]).unwrap()],
+        CMD_REPORT_RATE => {
+            let hz = protocol::parse_report_rate(&req.payload).unwrap();
+            vec![Frame::response(CMD_REPORT_RATE, req.seq, ResultCode::Accepted, encode_report_rate(hz)).unwrap()]
+        }
+        _ => vec![],
+    }
+}
+
+fn seeded() -> Arc<std::sync::Mutex<BTreeMap<String, f64>>> {
+    let t = table();
+    let mut m = BTreeMap::new();
+    for p in &t.params {
+        m.insert(p.id.clone(), p.default);
+    }
+    Arc::new(std::sync::Mutex::new(m))
+}
+
+#[tokio::test]
+async fn hello_reports_identity_and_versions() {
+    let mut h = Harness::new(|req| if req.cmd == CMD_HELLO { hello_frame(req) } else { vec![] });
+    let mut send = h.send();
+    let report = h.session.hello(&mut send).await.expect("hello");
+    assert_eq!(report.state, DeviceState::Idle);
+    assert_eq!(report.uid, "111111111111111111111111");
+    assert!(report.uid_valid);
+    assert_eq!(report.fw_ver, 0x0102);
+    assert_eq!(report.pset_ver, 3);
+    assert_eq!(h.session.device_pset_ver, 3);
+    assert_eq!(h.session.report_hz, 50);
+}
+
+#[tokio::test]
+async fn single_write_updates_local_value_from_readback() {
+    let store = seeded();
+    let mut h = Harness::new(device_handler(store.clone(), None));
+    h.session.pset = Some(ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0));
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.write_param("POS_KP", 3.5, &mut send, &mut read).await.unwrap();
+    assert_eq!(out.result, ChangeResult::Applied, "{out:?}");
+    assert_eq!(out.previous, Some(2.4));
+    assert!((out.readback.unwrap() - 3.5).abs() < 1e-6);
+    assert!((h.session.values["POS_KP"] - 3.5).abs() < 1e-6);
+    assert!((h.session.pset.as_ref().unwrap().value("POS_KP").unwrap() - 3.5).abs() < 1e-6);
+    assert_eq!(store.lock().unwrap()["POS_KP"], 3.5);
+}
+
+#[tokio::test]
+async fn rejected_write_keeps_both_sides_and_records_the_code() {
+    let store = seeded();
+    let mut h = Harness::new(device_handler(store.clone(), Some("POS_KP".into())));
+    h.session.pset = Some(ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0));
+    h.session.values.insert("POS_KP".into(), 2.4);
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.write_param("POS_KP", 3.5, &mut send, &mut read).await.unwrap();
+    assert_eq!(out.result, ChangeResult::Rejected);
+    assert_eq!(out.code, Some(errors::UNSUPPORTED_PARAM));
+    assert_eq!(h.session.values["POS_KP"], 2.4);
+    assert_eq!(store.lock().unwrap()["POS_KP"], 2.4);
+    let pset = h.session.pset.as_ref().unwrap();
+    assert_eq!(pset.value("POS_KP"), Some(2.4));
+    assert_eq!(pset.change_log.len(), 1);
+    assert_eq!(pset.change_log[0].result, ChangeResult::Rejected);
+}
+
+#[tokio::test]
+async fn timeout_marks_not_applied_without_touching_values() {
+    let mut h = Harness::new(|_| vec![]);
+    h.session.pset = Some(ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0));
+    h.session.values.insert("POS_KP".into(), 2.4);
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.write_param("POS_KP", 3.5, &mut send, &mut read).await.unwrap();
+    assert_eq!(out.result, ChangeResult::Timeout);
+    assert!(!out.readback_ok);
+    assert_eq!(h.session.values["POS_KP"], 2.4);
+    assert_eq!(h.session.pset.as_ref().unwrap().value("POS_KP"), Some(2.4));
+    assert_eq!(h.frames.load(Ordering::Relaxed), 2, "timeout retries exactly once");
+}
+
+#[tokio::test]
+async fn out_of_range_is_blocked_before_any_frame() {
+    let mut h = Harness::new(|_| vec![]);
+    h.session.values.insert("POS_OUT_LIM".into(), 800.0);
+    let mut send = h.send();
+    let mut read = h.send();
+    let err = h.session.write_param("POS_KP", 100.0, &mut send, &mut read).await.unwrap_err();
+    assert_eq!(err.code, errors::DOWNSTREAM_OUT_OF_RANGE);
+    assert_eq!(h.frames.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn group_stops_at_first_failure_and_keeps_the_prefix() {
+    let store = seeded();
+    let mut h = Harness::new(device_handler(store.clone(), Some("POS_KI".into())));
+    h.session.pset = Some(ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0));
+    let mut values = BTreeMap::new();
+    values.insert("POS_KP".to_string(), 3.5);
+    values.insert("POS_KD".to_string(), 0.2);
+    values.insert("POS_KI".to_string(), 0.5);
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.write_group("位置环", &values, &mut send, &mut read).await.unwrap();
+    assert!(out.partial);
+    assert_eq!(out.applied, 1);
+    assert_eq!(out.failed, 1);
+    assert_eq!(out.stopped_at.as_deref(), Some("POS_KI"));
+    assert_eq!(out.items.len(), 2, "items after the failure are not sent");
+    assert!(!out.version_bumped);
+    assert_eq!(h.session.pset.as_ref().unwrap().pset_version, 1);
+    assert_eq!(store.lock().unwrap()["POS_KP"], 3.5);
+}
+
+fn twelve_param_table() -> ModelTable {
+    let params = (1..=12)
+        .map(|i| pdef::ParamMeta {
+            id: format!("P{i}"),
+            display_name: format!("参数 {i}"),
+            group: "G".into(),
+            dtype: pdef::DType::Float32,
+            unit: String::new(),
+            min: 0.0,
+            max: 10.0,
+            step: 0.1,
+            default: 0.0,
+            persistence: pdef::Persistence::Ram,
+            out_of_range: pdef::OutOfRange::Block,
+            access: pdef::Access::Rw,
+            param_set_version: 1,
+            description: String::new(),
+            condition: String::new(),
+            migrate: None,
+        })
+        .collect();
+    ModelTable { model: "test".into(), business_type: "test".into(), params }
+}
+
+#[tokio::test]
+async fn group_of_twelve_stops_at_the_ninth_rejection_without_resending() {
+    let t = twelve_param_table();
+    let store = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let base = device_handler(store.clone(), None);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let mut h = Harness::with_table(
+        t.clone(),
+        move |req| {
+            if req.cmd == CMD_SET {
+                // OI-07 / --reject-nth 9:1: the ninth SET answers 0x01.
+                if counter.fetch_add(1, Ordering::Relaxed) + 1 == 9 {
+                    return vec![
+                        Frame::response(CMD_SET, req.seq, ResultCode::OutOfRange, vec![]).unwrap(),
+                    ];
+                }
+            }
+            base(req)
+        },
+        None,
+    );
+    h.session.pset = Some(ParamSet::from_defaults(&t, "x", "uid", vec!["test".into()], 0));
+    h.session.device_pset_ver = 1;
+    let values: BTreeMap<String, f64> = (1..=12).map(|i| (format!("P{i}"), i as f64 * 0.1)).collect();
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.write_group("G", &values, &mut send, &mut read).await.unwrap();
+    assert!(out.partial);
+    assert_eq!(out.applied, 8);
+    assert_eq!(out.failed, 1);
+    assert_eq!(out.stopped_at.as_deref(), Some("P9"));
+    assert_eq!(out.items.len(), 9, "items after the failure are not sent");
+    assert!(!out.version_bumped);
+    assert_eq!(h.session.pset.as_ref().unwrap().pset_version, 1);
+    // The eight applied items are not re-sent: exactly nine SET transmissions.
+    assert_eq!(attempts.load(Ordering::Relaxed), 9);
+    let pset = h.session.pset.as_ref().unwrap();
+    assert_eq!(pset.change_log.len(), 9);
+    assert_eq!(pset.change_log.iter().filter(|c| c.result == ChangeResult::Applied).count(), 8);
+    assert_eq!(pset.change_log.iter().filter(|c| c.result != ChangeResult::Applied).count(), 1);
+    let store = store.lock().unwrap();
+    assert_eq!(store.len(), 8);
+    assert!(!store.contains_key("P9"));
+}
+
+#[tokio::test]
+async fn successful_group_bumps_version_and_writes_it_to_the_device() {
+    let store = seeded();
+    let written = Arc::new(AtomicUsize::new(0));
+    let w = written.clone();
+    let base = device_handler(store, None);
+    let mut h = Harness::new(move |req| {
+        if req.cmd == CMD_PSET_VERSION {
+            w.fetch_add(1, Ordering::Relaxed);
+        }
+        base(req)
+    });
+    h.session.pset = Some(ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0));
+    h.session.device_pset_ver = 1;
+    let mut values = BTreeMap::new();
+    values.insert("POS_KP".to_string(), 3.5);
+    values.insert("POS_KI".to_string(), 0.5);
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.write_group("位置环", &values, &mut send, &mut read).await.unwrap();
+    assert!(!out.partial);
+    assert!(out.version_bumped);
+    assert_eq!(out.pset_version, 2);
+    assert_eq!(h.session.pset.as_ref().unwrap().pset_version, 2);
+    assert_eq!(h.session.device_pset_ver, 2);
+    assert_eq!(written.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn group_is_refused_when_device_and_local_versions_differ() {
+    let mut h = Harness::new(|_| vec![]);
+    h.session.pset = Some(ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0));
+    h.session.device_pset_ver = 7;
+    let mut values = BTreeMap::new();
+    values.insert("POS_KP".to_string(), 3.5);
+    values.insert("POS_KI".to_string(), 0.5);
+    let mut send = h.send();
+    let mut read = h.send();
+    let err = h.session.write_group("位置环", &values, &mut send, &mut read).await.unwrap_err();
+    assert_eq!(err.code, errors::STATE_NOT_ALLOWED);
+    assert_eq!(h.frames.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn read_all_falls_back_to_get_and_marks_illegal_values() {
+    let t = table();
+    let mut h = Harness::new(move |req| match req.cmd {
+        CMD_LIST => vec![Frame::response(CMD_LIST, req.seq, ResultCode::UnknownCommand, vec![]).unwrap()],
+        CMD_GET => {
+            let id = protocol::parse_get(&req.payload).unwrap();
+            let raw = if id.as_str() == "POS_KP" {
+                99.0
+            } else {
+                t.params.iter().find(|p| p.id == id.as_str()).map(|p| p.default).unwrap_or(0.0)
+            };
+            let value = if id.as_str() == "ENC_CPR" {
+                Value::Uint16(raw as u16)
+            } else if id.as_str() == "GYRO_FILT" || id.as_str() == "REPORT_HZ" {
+                Value::Uint8(raw as u8)
+            } else {
+                Value::Float32(raw as f32)
+            };
+            vec![Frame::response(CMD_GET, req.seq, ResultCode::Accepted, encode_get_response(&id, value)).unwrap()]
+        }
+        _ => vec![],
+    });
+    let mut send = h.send();
+    let out = h.session.read_all(&mut send).await.unwrap();
+    assert_eq!(out.source, "get");
+    assert_eq!(out.values.len(), 25);
+    assert_eq!(out.values["POS_KP"], 99.0);
+    assert!(out.illegal.contains(&"POS_KP".to_string()));
+    assert!((out.values["POS_KD"] - 0.1).abs() < 1e-6);
+}
+
+fn sample_value(p: &pdef::ParamMeta) -> Value {
+    match p.dtype {
+        DType::Uint16 => Value::Uint16(p.default as u16),
+        DType::Uint8 | DType::Enum | DType::Bool => Value::Uint8(p.default as u8),
+        _ => Value::Float32(p.default as f32),
+    }
+}
+
+#[tokio::test]
+async fn list_sweep_reads_every_item_by_index() {
+    let t = table();
+    let total = t.params.len() as u16;
+    assert_eq!(total, 25);
+    let t2 = t.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut h = Harness::new(move |req| match req.cmd {
+        CMD_LIST => {
+            count.fetch_add(1, Ordering::Relaxed);
+            let index = protocol::parse_list_request(&req.payload).unwrap();
+            let p = &t2.params[index as usize];
+            let item = ListItem {
+                total,
+                index,
+                id: ParamId::new(p.id.clone()).unwrap(),
+                value: sample_value(p),
+            };
+            vec![Frame::response(CMD_LIST, req.seq, ResultCode::Accepted, encode_list_response(&item).unwrap()).unwrap()]
+        }
+        _ => vec![],
+    });
+    let mut send = h.send();
+    let out = h.session.read_all(&mut send).await.unwrap();
+    assert_eq!(out.source, "list");
+    assert_eq!(out.values.len(), 25);
+    assert_eq!(out.values["POS_KP"], 2.4f32 as f64);
+    // One request per item, index 0..24, no GET fallback.
+    assert_eq!(calls.load(Ordering::Relaxed), 25);
+}
+
+#[tokio::test]
+async fn list_total_change_restarts_once_then_fails_with_1007() {
+    let t = table();
+    let t2 = t.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut h = Harness::new(move |req| match req.cmd {
+        CMD_LIST => {
+            count.fetch_add(1, Ordering::Relaxed);
+            let index = protocol::parse_list_request(&req.payload).unwrap();
+            // Acceptance case: at the 10th item `total` grows from 25 to 26.
+            let total = if index >= 9 { 26 } else { 25 };
+            let p = &t2.params[index as usize];
+            let item = ListItem {
+                total,
+                index,
+                id: ParamId::new(p.id.clone()).unwrap(),
+                value: sample_value(p),
+            };
+            vec![Frame::response(CMD_LIST, req.seq, ResultCode::Accepted, encode_list_response(&item).unwrap()).unwrap()]
+        }
+        _ => vec![],
+    });
+    let mut send = h.send();
+    let err = h.session.read_all(&mut send).await.unwrap_err();
+    assert_eq!(err.code, errors::L2_FRAME_FORMAT);
+    assert!(err.message.contains("total"));
+    // 10 requests in the first sweep + 10 in the restart.
+    assert_eq!(calls.load(Ordering::Relaxed), 20);
+}
+
+#[tokio::test]
+async fn list_index_mismatch_is_discarded_and_requested_again() {
+    let t = table();
+    let t2 = t.clone();
+    let wrong_once = Arc::new(AtomicUsize::new(0));
+    let flag = wrong_once.clone();
+    let mut h = Harness::new(move |req| match req.cmd {
+        CMD_LIST => {
+            let index = protocol::parse_list_request(&req.payload).unwrap();
+            let answered = if index == 1 && flag.fetch_add(1, Ordering::Relaxed) == 0 {
+                0 // wrong index once; the host must discard it and re-request index 1
+            } else {
+                index
+            };
+            let p = &t2.params[answered as usize];
+            let item = ListItem {
+                total: 25,
+                index: answered,
+                id: ParamId::new(p.id.clone()).unwrap(),
+                value: sample_value(p),
+            };
+            vec![Frame::response(CMD_LIST, req.seq, ResultCode::Accepted, encode_list_response(&item).unwrap()).unwrap()]
+        }
+        _ => vec![],
+    });
+    let mut send = h.send();
+    let out = h.session.read_all(&mut send).await.unwrap();
+    assert_eq!(out.source, "list");
+    assert_eq!(out.values.len(), 25);
+    assert_eq!(out.values["POS_KI"], 0.0);
+}
+
+#[tokio::test]
+async fn report_rate_uses_the_device_echo() {
+    let mut h = Harness::new(|req| {
+        if req.cmd == CMD_REPORT_RATE {
+            vec![Frame::response(CMD_REPORT_RATE, req.seq, ResultCode::Accepted, vec![20]).unwrap()]
+        } else {
+            vec![]
+        }
+    });
+    let mut send = h.send();
+    assert_eq!(h.session.set_report_rate(20, &mut send).await.unwrap(), 20);
+    assert_eq!(h.session.report_hz, 20);
+    let err = h.session.set_report_rate(0, &mut send).await.unwrap_err();
+    assert_eq!(err.code, errors::DOWNSTREAM_OUT_OF_RANGE);
+    assert_eq!(h.frames.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn calibration_is_an_action_with_mask_validation() {
+    let mut h = Harness::new(|req| {
+        if req.cmd == CMD_ZERO_CALIB {
+            vec![Frame::response(CMD_ZERO_CALIB, req.seq, ResultCode::InProgress, vec![]).unwrap()]
+        } else {
+            vec![]
+        }
+    });
+    let mut send = h.send();
+    let err = h.session.zero_calib(0x09, &mut send).await.unwrap_err();
+    assert_eq!(err.code, errors::ILLEGAL_VALUE);
+    assert_eq!(h.frames.load(Ordering::Relaxed), 0);
+    assert_eq!(h.session.zero_calib(0x07, &mut send).await.unwrap(), CalibReply::InProgress);
+}
+
+// --- Phase 4: anomaly recovery (R16/V14) ------------------------------------------------
+
+#[tokio::test]
+async fn hello_with_other_proto_version_is_rejected_with_1005() {
+    let mut h = Harness::new(|req| {
+        if req.cmd == CMD_HELLO {
+            HelloInfo {
+                proto_ver: SUPPORTED_PROTO_VER + 1,
+                state: DeviceState::Idle.report_value(),
+                uid: [0x11; 12],
+                fw_ver: 0x0102,
+                pset_ver: 0,
+                rate: 50,
+            }
+            .encode_frame(req.seq)
+            .map(|f| vec![f])
+            .unwrap_or_default()
+        } else {
+            vec![]
+        }
+    });
+    let mut send = h.send();
+    let err = h.session.hello(&mut send).await.unwrap_err();
+    assert_eq!(err.code, errors::PROTOCOL_VERSION_MISMATCH);
+    assert!(err.message.contains("协议版本不匹配"), "{}", err.message);
+    assert!(h.session.hello.is_none(), "a mismatched HELLO must not be cached");
+}
+
+#[tokio::test]
+async fn link_loss_mid_group_keeps_applied_items_and_stops() {
+    let store = seeded();
+    // SET + GET(readback) of the first item, then the cable is pulled.
+    let mut h = Harness::new_dropping(device_handler(store.clone(), None), Some(2));
+    h.session.pset = Some(ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0));
+    let mut values = BTreeMap::new();
+    values.insert("POS_KP".to_string(), 3.5);
+    values.insert("POS_KI".to_string(), 0.5);
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.write_group("位置环", &values, &mut send, &mut read).await.unwrap();
+    assert!(out.partial, "link loss must mark the batch partial");
+    assert_eq!(out.applied, 1, "the first item stays applied");
+    assert_eq!(out.stopped_at.as_deref(), Some("POS_KI"));
+    assert!(!out.version_bumped, "a partial batch must not bump the version");
+    assert_eq!(h.session.pset.as_ref().unwrap().pset_version, 1);
+    assert_eq!(store.lock().unwrap()["POS_KP"], 3.5);
+    assert_ne!(store.lock().unwrap()["POS_KI"], 0.5, "the failed item was not written");
+}
