@@ -1,1 +1,5 @@
 *.sh text eol=lf
+# Sealed config files (BTDV envelope) are CRC32/length-checked over the raw payload bytes.
+# Any EOL conversion on checkout breaks the seal, so keep these bytes exactly as committed.
+config.sample/**/*.json -text
+fixtures/*.bin -text
