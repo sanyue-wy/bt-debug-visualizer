@@ -1,6 +1,7 @@
 /** WebSocket client to bt-debugd (R8/R34).
  *
- *  - token comes from the URL (`?token=...`); the backend also accepts the HttpOnly cookie
+ *  - authentication uses the HttpOnly `btdv_token` cookie set by the initial page load; the
+ *    one-time token is never repeated in request URLs (it only bootstraps the first navigation)
  *  - every request carries a `rid`, echoed by the backend, so concurrent commands never mix up
  *  - reconnects with exponential backoff (1 s → 10 s) and rejects pending requests on close
  */
@@ -17,7 +18,6 @@ let socket: WebSocket | null = null
 let nextRid = 1
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let backoff = 1000
-let token = ''
 let manualClose = false
 
 export function onEvent(cb: (ev: ServerEvent | { type: 'ws_open' } | { type: 'ws_close' }) => void) {
@@ -33,20 +33,14 @@ function emit(ev: ServerEvent | { type: 'ws_open' } | { type: 'ws_close' }) {
   for (const cb of eventHandlers) cb(ev)
 }
 
-/** The one-time token is shared by the WebSocket and the local admin endpoints. */
-export function currentToken() {
-  return token
-}
-
-export function connect(urlToken: string) {
-  token = urlToken
+export function connect() {
   manualClose = false
   open()
 }
 
 function open() {
-  if (!token) return
-  socket = new WebSocket(`ws://${location.host}/ws?token=${encodeURIComponent(token)}`)
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
+  socket = new WebSocket(`${scheme}://${location.host}/ws`)
   socket.onopen = () => {
     backoff = 1000
     emit({ type: 'ws_open' })

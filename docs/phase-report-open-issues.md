@@ -23,6 +23,7 @@
 | §2.2 | 自检脚本 | 新增 `scripts/check.sh`：build + test + pnpm build；有 `firmware/` 才跑 `make -C firmware test`，缺失时打印说明并跳过（不算失败） | 脚本可执行、`bash -n` 通过 | ✅ |
 | §2.3 | `sim --engine c` | **无法实现**：仓库无 `firmware/`、无 `btdbg.c`、无 C 工具链集成；模拟固件只有 Rust 引擎 | — | ⛔ 已在报告说明 |
 | UI 冒烟 | Playwright 注入 `40 00 06 04` → 状态栏「故障 · 电机过流 / 堵转」；`40 00 06 99` → 「故障 · 原因码 0x99」；遥测 `ch=0x09` → 曲线 `ch0x09.f0`；心跳回到空闲后原因自动清除 | 截图 `docs/evidence/open-issues-smoke.png` | ✅ |
+| 安全审查 | 自动审查指出 HTTP/WS 请求 URL 携带 token；改为首次导航设置 HttpOnly `btdv_token` cookie，前端 `history.replaceState` 移除地址栏 token，HTTP 用同源 cookie、WS 握手用 cookie（后端仍兼容 query token） | 浏览器实测：地址栏无 token、`/api/logs/files` 200、无 token WS 可握手并注入 STATE | ✅ |
 | 文档 | appendix / README / config | appendix 升 v1.2（含「与 v1.1 的差异」）；README、`firmware-notes.md`、`fixtures/README.md`、`config.sample/README.md`、`test-cases.md` 同步 | — | ✅ |
 
 ## 2. 全量验证

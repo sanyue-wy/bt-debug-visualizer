@@ -532,8 +532,10 @@ export const useDevice = defineStore('device', () => {
 
   function start() {
     onEvent(handleEvent)
-    const token = new URLSearchParams(location.search).get('token') ?? ''
-    connect(token)
+    const token = new URLSearchParams(location.search).get('token')
+    connect()
+    // The cookie is set by the page response; keep the one-time token out of history/address bar.
+    if (token) history.replaceState(null, '', location.pathname + location.hash)
   }
 
   function stop() {

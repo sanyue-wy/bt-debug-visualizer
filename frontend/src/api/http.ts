@@ -1,9 +1,9 @@
 /** Local admin endpoints (AC-28/29): persistent-log export and the debug ring.
  *
  *  They are plain HTTP rather than WS commands because they move files, not device traffic.
- *  The same one-time token and loopback restriction apply (R34).
+ *  The loopback restriction and the HttpOnly `btdv_token` cookie apply (R34); the token is
+ *  not put in request URLs.
  */
-import { currentToken } from './ws'
 
 export interface LogFileInfo {
   name: string
@@ -20,10 +20,9 @@ export interface DebugRecord {
 }
 
 async function call<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  const token = currentToken()
-  const sep = path.includes('?') ? '&' : '?'
-  const res = await fetch(`${path}${sep}token=${encodeURIComponent(token)}`, {
+  const res = await fetch(path, {
     method,
+    credentials: 'same-origin',
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })

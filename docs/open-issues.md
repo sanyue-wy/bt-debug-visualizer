@@ -56,7 +56,7 @@
 
 ## 5. 使用注意（非缺陷）
 
-- 一次性 token 每次启动变化：后端重启后旧页面 URL 失效，需要从启动日志/`runtime.json` 取新 URL。
+- 一次性 token 每次启动变化：后端重启后旧页面 URL 失效，需要从启动日志/`runtime.json` 取新 URL。首次导航后后端设置 HttpOnly cookie，前端把 token 从地址栏移除，后续 HTTP/WS 走 cookie。
 - 浏览器会缓存 `index.html`：重新 `pnpm build` 后请强刷或加查询串。
 - 模拟固件重启会把设备参数与设备参数集版本恢复为初始值（用于复现 AC-11/AC-12 的重连差异）。
 - `config/reason/*.json`、`config/telemetry/*.json`、`pdef/*.json` 修改后必须 `bt-debugd seal <文件>`，否则拒绝加载。
