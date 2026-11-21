@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** Multi-channel live chart bound to the store's telemetry series. */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useDevice } from '../stores/device'
 import { PALETTE } from '../utils/params'
 import LineChart, { type ChartSeries } from './LineChart.vue'
@@ -68,6 +68,28 @@ const chartSeries = computed<ChartSeries[]>(() =>
   }),
 )
 
+/**
+ * Telemetry arrives at up to 100 frames/s (50 Hz × 2 channels). Rebuilding every chart series
+ * on each frame copies the whole ring and redraws uPlot, which saturates a CPU core on real
+ * hardware. Paint at ~12 Hz instead; samples are still appended at full rate, so nothing is lost.
+ */
+const paintTimes = shallowRef<number[]>([])
+const paintSeries = shallowRef<ChartSeries[]>([])
+let paintTimer: number | null = null
+function schedulePaint() {
+  if (paintTimer !== null) return
+  paintTimer = window.setTimeout(() => {
+    paintTimer = null
+    paintTimes.value = times.value
+    paintSeries.value = chartSeries.value
+  }, 80)
+}
+watch(() => times.value.length, schedulePaint)
+watch(active, schedulePaint, { deep: true })
+onBeforeUnmount(() => {
+  if (paintTimer !== null) window.clearTimeout(paintTimer)
+})
+
 function lastValue(id: string): string {
   const s = dev.series[id]
   if (!s || !s.v.length) return '—'
@@ -98,8 +120,8 @@ function lastValue(id: string): string {
       </div>
     </header>
     <LineChart
-      :times="times"
-      :series="chartSeries"
+      :times="paintTimes"
+      :series="paintSeries"
       :height="height"
       :max-points="dev.downsample ? 1200 : 100000"
       empty-text="设备尚未上报遥测数据"

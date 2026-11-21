@@ -52,6 +52,8 @@ use transport::{BluetoothTransport, TransportError};
 pub enum LinkSpec {
     Sim,
     Spp(String),
+    /// Transparent BLE module (DX-BT24 etc.) reached over GATT.
+    Ble(transport::BleConfig),
     Mock(PathBuf),
 }
 
@@ -170,6 +172,7 @@ impl AppState {
             LinkSpec::Sim => Box::new(transport::SimTransport::new(host::sim_config(&self.table, &self.sim))),
             LinkSpec::Mock(path) => Box::new(transport::MockTransport::new(transport::MockConfig::new(path))),
             LinkSpec::Spp(port) => Box::new(transport::SppTransport::new(port, transport::SerialParams::default())),
+            LinkSpec::Ble(cfg) => Box::new(transport::BleTransport::new(cfg.clone())),
         };
         let name = transport.name().to_string();
         open_link(self.clone(), transport)
@@ -898,10 +901,44 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
                 }
             });
         }
+        "link.scan_ble" => {
+            let reply = reply.clone();
+            let timeout_ms = msg
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(1000, 20_000);
+            tokio::spawn(async move {
+                match tokio::task::spawn_blocking(move || {
+                    transport::list_ble_devices(Duration::from_millis(timeout_ms))
+                })
+                .await
+                {
+                    Ok(Ok(devices)) => {
+                        let list: Vec<_> = devices
+                            .iter()
+                            .map(|d| {
+                                json!({
+                                    "name": d.name,
+                                    "address": d.address,
+                                    "rssi": d.rssi,
+                                    "advertisesService": d.advertises_service,
+                                })
+                            })
+                            .collect();
+                        reply.ok("link.scan_ble", json!(list));
+                    }
+                    Ok(Err(e)) => reply.err("link.scan_ble", e.code(), e.to_string()),
+                    Err(e) => reply.err("link.scan_ble", errors::PORT_OPEN_FAILED, e.to_string()),
+                }
+            });
+        }
         "link.connect" => {
             let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("sim").to_string();
             let port = msg.get("port").and_then(|v| v.as_str()).map(str::to_string);
             let file = msg.get("file").and_then(|v| v.as_str()).map(PathBuf::from);
+            // BLE: target is a name or MAC; optional UUID overrides keep other modules usable.
+            let target = msg.get("target").and_then(|v| v.as_str()).map(str::to_string);
             let app = app.clone();
             let reply = reply.clone();
             tokio::spawn(async move {
@@ -918,6 +955,43 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
                         Some(port) => LinkSpec::Spp(port),
                         None => {
                             reply.bad("link.connect", "com 模式需要 port");
+                            return;
+                        }
+                    },
+                    "ble" => match target {
+                        Some(target) => {
+                            let mut cfg = transport::BleConfig::from_target(&target);
+                            if let Some(s) = msg.get("service").and_then(|v| v.as_str()) {
+                                match uuid::Uuid::parse_str(s) {
+                                    Ok(u) => cfg.service = u,
+                                    Err(_) => {
+                                        reply.bad("link.connect", &format!("service UUID 不合法: {s}"));
+                                        return;
+                                    }
+                                }
+                            }
+                            if let Some(s) = msg.get("notify").and_then(|v| v.as_str()) {
+                                match uuid::Uuid::parse_str(s) {
+                                    Ok(u) => cfg.notify = u,
+                                    Err(_) => {
+                                        reply.bad("link.connect", &format!("notify UUID 不合法: {s}"));
+                                        return;
+                                    }
+                                }
+                            }
+                            if let Some(s) = msg.get("write").and_then(|v| v.as_str()) {
+                                match uuid::Uuid::parse_str(s) {
+                                    Ok(u) => cfg.write = u,
+                                    Err(_) => {
+                                        reply.bad("link.connect", &format!("write UUID 不合法: {s}"));
+                                        return;
+                                    }
+                                }
+                            }
+                            LinkSpec::Ble(cfg)
+                        }
+                        None => {
+                            reply.bad("link.connect", "ble 模式需要 target（设备名或 MAC）");
                             return;
                         }
                     },

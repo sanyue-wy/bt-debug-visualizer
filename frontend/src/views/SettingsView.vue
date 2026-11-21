@@ -53,6 +53,15 @@ function connectSim() {
 function connectPort(p: string) {
   void dev.connectLink('com', p)
 }
+function connectBle(target: string) {
+  void dev.connectLink('ble', target)
+}
+/** Manual entry, for a module that has not shown up in a scan (or is connected already). */
+const bleManual = ref('')
+const bleManualValid = computed(() => bleManual.value.trim().length >= 3)
+function connectBleManual() {
+  if (bleManualValid.value) connectBle(bleManual.value.trim())
+}
 
 // --- live performance panel (AC-23 / R15) -------------------------------------------------
 const fps = ref(0)
@@ -110,6 +119,53 @@ const writeOk = computed(() => !!dev.lastWrite && dev.lastWrite.ms <= writeBudge
           </ul>
           <p v-else class="hint">尚未枚举串口。</p>
           <p class="hint">后端只监听 127.0.0.1，并校验一次性 token 与 Origin（R34）。</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <header class="ph"><h3>BLE 模组</h3><span class="mini">DX-BT24 等透传模块</span></header>
+        <div class="body">
+          <div class="row">
+            <button class="btn" :disabled="dev.connected || dev.bleScanning" @click="dev.scanBle()">
+              {{ dev.bleScanning ? '扫描中…' : '扫描 BLE' }}
+            </button>
+          </div>
+          <p class="hint">
+            模块须上电且未被其他主机连接；服务 FFE0、通知/写入 FFE1。扫描结果按是否广播该服务排序。
+          </p>
+          <ul v-if="dev.bleDevices.length" class="ports">
+            <li v-for="d in dev.bleDevices" :key="d.address">
+              <span class="mono">{{ d.address }}</span>
+              <span class="pname">
+                {{ d.name ?? '(未广播名称)' }}
+                <template v-if="d.rssi != null"> · {{ d.rssi }} dBm</template>
+                <template v-if="d.advertisesService"> · FFE0</template>
+              </span>
+              <button
+                class="mini-btn"
+                :disabled="dev.connected"
+                @click="connectBle(d.address)"
+              >
+                连接
+              </button>
+            </li>
+          </ul>
+          <p v-else class="hint">尚未扫描。若设备已连接过 Windows，可能不再广播，可手填名称或 MAC。</p>
+          <div class="row">
+            <input
+              v-model="bleManual"
+              class="inp"
+              placeholder="BT24 或 00:11:22:33:44:55"
+              :class="{ bad: bleManual.length > 0 && !bleManualValid }"
+            />
+            <button class="btn" :disabled="dev.connected || !bleManualValid" @click="connectBleManual">
+              连接
+            </button>
+          </div>
+          <p class="hint">
+            串口与 BLE 二选一：BLE 模块不需要虚拟 COM 口。UUID 与其他模组不同时用
+            <code>serve --ble … --ble-notify/--ble-write</code> 覆盖。
+          </p>
         </div>
       </section>
 

@@ -29,6 +29,7 @@ protocol = { path = "../../crates/protocol" }
 session = { path = "../../crates/session" }
 store = { path = "../../crates/store" }
 validate = { path = "../../crates/validate" }
+uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true }

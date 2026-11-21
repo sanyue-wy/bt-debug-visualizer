@@ -14,6 +14,8 @@ license = "LicenseRef-Proprietary"
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 serialport = "4"   # MPL-2.0: lock via Cargo.lock, never vendor/modify
+btleplug = "0.13"  # BLE GATT (DX-BT24 etc.); MIT/Apache-2.0/BSD-3-Clause
+uuid = "1"
 cobs = "0.5"
 crc = "3"
 crc32fast = "1"

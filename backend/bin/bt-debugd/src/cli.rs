@@ -54,6 +54,15 @@ pub enum Command {
     DebugLog(DebugLogArgs),
     /// 连续运行稳定性压测（进程内模拟固件，AC-23 / V13）
     Soak(SoakArgs),
+    /// 扫描附近的 BLE 设备（DX-BT24 等透传模组）
+    BleScan(BleScanArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct BleScanArgs {
+    /// 扫描时长（毫秒）
+    #[arg(long, default_value_t = 4000)]
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, clap::Args)]
@@ -156,6 +165,18 @@ pub struct ServeArgs {
     /// 打开真实 SPP 模组的 COM 口（默认 115200/8/1/None/无流控，TODO T2）
     #[arg(long)]
     pub com: Option<String>,
+    /// 连接 BLE 透传模组（DX-BT24 等）：设备名（如 BT24）或 MAC（00:11:22:33:44:55）
+    #[arg(long, value_name = "NAME|MAC")]
+    pub ble: Option<String>,
+    /// BLE 服务 UUID（默认 0000ffe0-0000-1000-8000-00805f9b34fb）
+    #[arg(long, value_name = "UUID", requires = "ble")]
+    pub ble_service: Option<String>,
+    /// BLE 通知 UUID（默认 0000ffe1-0000-1000-8000-00805f9b34fb）
+    #[arg(long, value_name = "UUID", requires = "ble")]
+    pub ble_notify: Option<String>,
+    /// BLE 写入 UUID（默认 0000ffe1-0000-1000-8000-00805f9b34fb）
+    #[arg(long, value_name = "UUID", requires = "ble")]
+    pub ble_write: Option<String>,
     /// 型号（决定门禁规则层与参数表目录；JDY-31 / HC-04）
     #[arg(long, default_value = "JDY-31")]
     pub model: String,
@@ -226,6 +247,36 @@ pub fn dispatch() -> i32 {
         Command::ExportLogs => call_backend("POST", "/api/logs/export", Some("{}")),
         Command::DebugLog(args) => debug_log_command(args),
         Command::Soak(args) => soak_command(args),
+        Command::BleScan(args) => ble_scan_command(args),
+    }
+}
+
+/// `bt-debugd ble-scan`: list BLE peripherals so the operator can copy a name or MAC into
+/// `serve --ble`. Sorted with modules that advertise the BT24 service first.
+fn ble_scan_command(args: BleScanArgs) -> i32 {
+    let timeout = std::time::Duration::from_millis(args.timeout_ms.clamp(500, 20_000));
+    match transport::list_ble_devices(timeout) {
+        Ok(devices) if devices.is_empty() => {
+            println!("未发现 BLE 设备（确认蓝牙已打开、模块已上电且未被其他主机连接）");
+            EXIT_OK
+        }
+        Ok(devices) => {
+            println!("{:<20} {:<20} {:>5}  {}", "名称", "MAC", "RSSI", "提示");
+            for d in devices {
+                println!(
+                    "{:<20} {:<20} {:>5}  {}",
+                    d.name.unwrap_or_else(|| "(未广播名称)".into()),
+                    d.address,
+                    d.rssi.map(|r| format!("{r} dBm")).unwrap_or_else(|| "-".into()),
+                    if d.advertises_service { "疑似 BT24（广播 FFE0/FFE1）" } else { "" }
+                );
+            }
+            EXIT_OK
+        }
+        Err(e) => {
+            eprintln!("BLE 扫描失败: {e}");
+            EXIT_SERVE_FAILED
+        }
     }
 }
 
@@ -579,6 +630,30 @@ fn load_gate(
     Ok(std::sync::Arc::new(rules))
 }
 
+/// Translate `serve --ble …` flags into a BLE link config (DX-BT24 defaults).
+fn build_ble_config(args: &ServeArgs) -> Result<Option<transport::BleConfig>, String> {
+    let Some(target) = args.ble.as_deref() else {
+        return Ok(None);
+    };
+    let mut cfg = transport::BleConfig::from_target(target);
+    let parse = |flag: &str, value: &Option<String>| -> Result<Option<uuid::Uuid>, String> {
+        value
+            .as_deref()
+            .map(|s| uuid::Uuid::parse_str(s).map_err(|_| format!("{flag} UUID 不合法: {s}")))
+            .transpose()
+    };
+    if let Some(u) = parse("--ble-service", &args.ble_service)? {
+        cfg.service = u;
+    }
+    if let Some(u) = parse("--ble-notify", &args.ble_notify)? {
+        cfg.notify = u;
+    }
+    if let Some(u) = parse("--ble-write", &args.ble_write)? {
+        cfg.write = u;
+    }
+    Ok(Some(cfg))
+}
+
 fn config_dir(arg: Option<PathBuf>) -> PathBuf {
     arg.map(paths::absolute).unwrap_or_else(paths::default_config_dir)
 }
@@ -689,6 +764,14 @@ async fn serve_async(args: ServeArgs) -> i32 {
         Ok(sim) => sim,
         Err(message) => {
             eprintln!("模拟固件参数错误: {message}");
+            return EXIT_SERVE_FAILED;
+        }
+    };
+    // Built before any field of `args` is moved out (it is passed by reference).
+    let ble_spec = match build_ble_config(&args) {
+        Ok(cfg) => cfg.map(server::LinkSpec::Ble),
+        Err(message) => {
+            eprintln!("BLE 参数错误: {message}");
             return EXIT_SERVE_FAILED;
         }
     };
@@ -812,9 +895,14 @@ async fn serve_async(args: ServeArgs) -> i32 {
         Some(server::LinkSpec::Sim)
     } else if let Some(file) = args.mock_file.clone() {
         Some(server::LinkSpec::Mock(paths::absolute(file)))
+    } else if ble_spec.is_some() {
+        ble_spec
     } else {
         args.com.clone().map(server::LinkSpec::Spp)
     };
+    if args.ble.is_some() && args.com.is_some() {
+        tracing::warn!(target: "audit", "--ble 与 --com 同时给出，使用 --ble");
+    }
     if let Some(spec) = initial {
         match app.connect_link(spec).await {
             Ok(()) => tracing::info!(target: "audit", port, "link opened and handshake started"),

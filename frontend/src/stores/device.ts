@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { close, connect, isOpen, onEvent, request } from '../api/ws'
 import type {
   BatchOutcome,
+  BleDeviceInfo,
   DiffReport,
   ModelTable,
   ParamMeta,
@@ -40,6 +41,8 @@ export interface ChannelSeries {
 }
 
 const MAX_POINTS = 2400
+/** Ring trim granularity: keeps the buffer between MAX_POINTS and MAX_POINTS + TRIM_CHUNK. */
+const TRIM_CHUNK = 600
 const MAX_EVENTS = 600
 
 export const useDevice = defineStore('device', () => {
@@ -64,6 +67,8 @@ export const useDevice = defineStore('device', () => {
   const telemetryMeta = ref<TelemetryChannelMeta[]>([])
   const stateReason = ref<{ code: number; label: string } | null>(null)
   const ports = ref<PortInfo[]>([])
+  const bleDevices = ref<BleDeviceInfo[]>([])
+  const bleScanning = ref(false)
   /** R24: default is no down-sampling; LTTB is an opt-in to keep the redraw rate up. */
   const downsample = ref(localStorage.getItem('btdv-downsample') === '1')
   function setDownsample(on: boolean) {
@@ -172,10 +177,13 @@ export const useDevice = defineStore('device', () => {
     s.t.push(t)
     s.v.push(value)
     s.illegal.push(illegalFlag)
-    if (s.t.length > MAX_POINTS) {
-      s.t.splice(0, s.t.length - MAX_POINTS)
-      s.v.splice(0, s.v.length - MAX_POINTS)
-      s.illegal.splice(0, s.illegal.length - MAX_POINTS)
+    // Trim in blocks. `splice(0, 1)` on a Vue reactive array walks every remaining element
+    // through the Proxy traps; with real firmware (~450 samples/s) one splice per sample is
+    // enough to saturate the main thread. One trim per TRIM_CHUNK samples is amortised.
+    if (s.t.length > MAX_POINTS + TRIM_CHUNK) {
+      s.t.splice(0, TRIM_CHUNK)
+      s.v.splice(0, TRIM_CHUNK)
+      s.illegal.splice(0, TRIM_CHUNK)
     }
   }
 
@@ -231,7 +239,8 @@ export const useDevice = defineStore('device', () => {
         break
       case 'telemetry':
         telemetryTicks.value.push(Date.now())
-        if (telemetryTicks.value.length > 400) telemetryTicks.value.splice(0, telemetryTicks.value.length - 400)
+        // Keep ≥ 5 s of ticks for the Hz readout, but trim in blocks (see appendSample).
+        if (telemetryTicks.value.length > 1200) telemetryTicks.value.splice(0, 600)
         for (const s of ev.samples) appendSample(s.id, s.value, s.illegal, ev.tickMs)
         if (status.value) {
           // Only real parameter ids belong in the parameter value map; telemetry channels
@@ -482,8 +491,22 @@ export const useDevice = defineStore('device', () => {
     else toast('err', '串口枚举失败', r.error.message)
   }
 
-  async function connectLink(kind: 'sim' | 'com', port?: string) {
-    const r = await request<{ status: string }>('link.connect', { kind, port }, 30_000)
+  async function scanBle(timeoutMs = 4000) {
+    bleScanning.value = true
+    try {
+      const r = await request<BleDeviceInfo[]>('link.scan_ble', { timeoutMs }, timeoutMs + 20_000)
+      if (r.ok) bleDevices.value = r.data
+      else toast('err', 'BLE 扫描失败', `${r.error.code} ${r.error.message}`)
+    } finally {
+      bleScanning.value = false
+    }
+  }
+
+  async function connectLink(kind: 'sim' | 'com' | 'ble', target?: string) {
+    const payload = kind === 'ble' ? { kind, target } : { kind, port: target }
+    // BLE: adapter + scan + connect + service discovery can take well over 30 s on a cold radio.
+    const timeout = kind === 'ble' ? 60_000 : 30_000
+    const r = await request<{ status: string }>('link.connect', payload, timeout)
     if (!r.ok) {
       toast('err', '连接失败', `${r.error.code} ${r.error.message}`)
       return false
@@ -559,6 +582,9 @@ export const useDevice = defineStore('device', () => {
     diff,
     calib,
     ports,
+    bleDevices,
+    bleScanning,
+    scanBle,
     downsample,
     setDownsample,
     lastWrite,

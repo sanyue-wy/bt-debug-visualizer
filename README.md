@@ -3,6 +3,136 @@
 Windows 10/11 上通过经典蓝牙 SPP（虚拟 COM 口）对小车 / 陀螺仪 / 陀螺仪小车做在线调参、曲线可视化与参数管理的上位机。
 架构：**Web 前端（Vue 3 + Vite + uPlot）+ 本地独立后端 `bt-debugd`（Rust + tokio）**，二者通过 127.0.0.1 WebSocket 通信。
 
+## 架构
+
+### 总览
+
+```
+┌────────────────────────────── 浏览器：Vue 3 SPA ──────────────────────────────┐
+│ views/ 七个页面   stores/device.ts（Pinia）   components/   utils/lttb.ts     │
+│   uPlot 实时曲线 · LTTB 抽稀 · 非法点红色覆盖                                   │
+│        │                                 │                                    │
+│        │ WebSocket /ws                    │ HTTP /api/*（日志/回放/参数/停机）  │
+│        │ 请求带 rid，响应按 rid 回填        │ 文件类操作走 HTTP，不占设备通道      │
+└────────┼─────────────────────────────────┼────────────────────────────────────┘
+         │   127.0.0.1:<随机端口>；HttpOnly Cookie `btdv_token`；Origin 白名单
+┌────────▼─────────────────────────────────▼────────────────────────────────────┐
+│ bt-debugd（单进程，tokio 多线程 runtime）                                       │
+│                                                                               │
+│  server.rs    HTTP/WS 路由、鉴权、静态资源、/health /metrics /api/shutdown      │
+│  host.rs      命令面：状态、参数读写、参数集、校准、性能、链路连接               │
+│  pipeline.rs  唯一 deframer + 广播总线（真机字节与 debug.inject 字节同一条路径） │
+│  session      seq 关联、超时重试、整组下发、回读比对、参数集版本规则             │
+│  validate     下行前校验链：pdef 类型/范围/步长 → device 状态写权限 → gate 规则  │
+│  transport    SPP（真串口）/ Mock（只回放字节）/ Sim（会应答的模拟固件）         │
+│  store        双槽参数集持久化（RawValue + CRC32，主槽坏则回退备槽）             │
+│  logging      持久日志 + 内存调试环（调试日志不进归档）                          │
+└────────┬──────────────────────────────────────────────────────────────────────┘
+         │ COMx  115200 / 8 / 1 / None / 无流控（HC-05 需 AT+UART=115200,0,0）
+┌────────▼───────────────────┐
+│ 小车 / 陀螺仪 / 陀螺仪小车固件 │   帧格式：COBS(payload ‖ CRC16-CCITT-FALSE) ‖ 0x00
+└────────────────────────────┘
+```
+
+### 分层职责
+
+| 层 | 位置 | 职责 | 关键约束 |
+|---|---|---|---|
+| L1 帧层 | `crates/framing` | COBS 编解码、CRC16 校验、流式拆帧与重同步 | 纯函数、无 I/O；坏帧只丢当前帧，从下一个 `0x00` 重新扫描，不会把流带偏 |
+| L2 协议层 | `crates/protocol` | 命令/应答/推送的字节布局（附录 A **v1.2**）、金样帧 | 逐字节冻结，由 14 组金样帧测试保护 |
+| 会话层 | `crates/session` | `seq` 关联器、超时重试、单项/整组下发、回读比对、参数集版本规则 | 500 ms 超时、重试 1 次、整组 ≤16 项且 3 s 预算（见 `settings/performance.json`） |
+| 设备层 | `crates/device` | 七状态机（disconnected/idle/self_test/running/calibrating/sleep/fault）+ 写权限矩阵 | 状态只采信固件上报；未知状态按 `Fault` 处理并报 2006 |
+| 校验层 | `crates/validate` | 组合 pdef + device + gate 的下行校验 | 校验失败不下发，直接返回 2xxx/3xxx |
+| 门禁层 | `crates/gate` | 声明式规则（6 类），只收紧不放松 | 规则文件 CRC32 seal，手改后必须 `gate seal`，否则启动 3004 |
+| 参数定义 | `crates/pdef` | 25 项 car 参数表 + 业务类型叠加（gyro/car） | 表来自配置，代码不含型号知识（AC-04/AC-38） |
+| 存储层 | `crates/store` | 双槽参数集：主/备槽、CRC 校验、zip 导出导入 | 写坏主槽自动回退备槽；归档不写调试日志 |
+| 传输层 | `crates/transport` | SPP / Mock / Sim 三种链路，统一 `TransportEvent` | Sim 支持故障注入：去重开关、持久化重启、拒绝注入、未知通道 |
+| 错误码 | `crates/errors` | 六段式错误码表（1xxx 兼容 … 6xxx 调试），`docs/error-codes.md` 由此生成 | 唯一真源，前后端共用同一套 code |
+| 日志 | `crates/logging` | 持久日志、内存调试环、脱敏、审计 target | 调试日志永不进入导出 zip（AC-29） |
+| 宿主 | `bin/bt-debugd` | 组装以上全部，提供 HTTP/WS/CLI/自检/压测 | 单实例互斥锁 + `runtime.json` 发现机制 |
+
+### crate 依赖方向（自下而上，无环）
+
+```
+errors ──┬─ framing ──┬─ transport ─┐
+         ├─ protocol ─┘             │
+         ├─ device ─────────────────┤
+         ├─ store ── pdef ── gate ──┤
+         ├─ logging                 │
+         └──────────── validate ────┤
+                        session ────┤
+                                    └── bt-debugd（axum / tokio / clap）
+```
+
+### 进程与任务模型
+
+单个 `bt-debugd` 进程，没有额外的 sidecar：
+
+- **transport 读任务**：串口/模拟链路按字节读入，转成 `TransportEvent` 送进 mpsc。
+- **pipeline**：全进程**只有一个** `Deframer`，真机字节和 `debug.inject` 注入字节走同一条路径，因此重同步规则完全一致；解出的帧再广播到总线。
+- **host actor**：独占 `Session`、参数集与设备状态，串行处理 WS 命令，保证同一时刻只有一条设备事务在飞。
+- **watchdog**：3 s 收不到有效帧判定链路丢失，按 3×2 s 重连；重连后做回读差异展示。
+- **server**：axum 提供静态资源 + WS + 少量文件型 HTTP 接口。
+
+### 一次「写参数」的完整链路
+
+1. 前端 `param.write { rid, id, value }` → WS。
+2. `server.rs` 解析后转给 host actor，先查 `rid` 是否重复。
+3. **validate**：pdef 类型/范围/步长 → device 写权限矩阵（如 `running` 下不可写）→ gate 规则（车型/设备级）。
+4. **session** 组帧 → CRC16 → COBS → 串口；记录 `seq`，启动 500 ms 定时器，超时重试 1 次。
+5. 设备回 ACK → framing 校验 → protocol 解析 → session 按 `seq` 关联。
+6. **回读**：再发一次 GET 并比对，不一致则结果记为 `readback_mismatch`。
+7. **store** 落盘：RawValue + CRC 写主槽，失败回退备槽；参数集版本递增。
+8. 返回 `result`（按 `rid`），并广播 `transaction` / `batch` 事件；审计日志记一条。
+9. 前端按 `result` 与 `readbackOk` 着色，差异在「参数集与版本」页高亮。
+
+### 遥测链路
+
+固件周期上报 → pipeline 解帧 → host 按 `telemetry_batch_ms`（默认 50 ms）聚合 → `telemetry` 事件 → Pinia → uPlot；前端用自写 LTTB 抽稀降采样，非法/越界点用红色覆盖，不参与插值。
+
+### 前端结构
+
+| 路径 | 作用 |
+|---|---|
+| `src/views/` | 总览 / 电机 PID / 陀螺仪 / 整车 / 参数集与版本 / 日志 / 设置 |
+| `src/api/ws.ts` | WS 客户端：`rid` 关联、指数退避重连（1 s→10 s）、关闭时拒绝未决请求 |
+| `src/api/http.ts` | 文件型接口：日志列表/导出、调试环 |
+| `src/stores/device.ts` | 唯一的 Pinia store，聚合状态、参数、遥测与事件 |
+| `src/components/` | `LiveChart`（uPlot）、`GroupPanel`、`ParamRow`、`Toasts`、`ConfirmDialog` |
+| `src/utils/` | `lttb.ts` 抽稀、`params.ts` 校验与格式化 |
+| `src/types/protocol.ts` | 与 Rust 端 serde camelCase 对齐的线协议类型 |
+
+### 配置与运行时文件
+
+```
+<配置目录>（默认 %LOCALAPPDATA%\bt-debug-visualizer\config）
+├─ gate/        门禁规则（general.json + model/<型号>.json），CRC32 seal
+├─ pdef/        参数表 <型号>/<业务>.json（主槽 + 备槽），含 _header
+├─ params/      参数集版本与变更日志
+├─ settings/    performance.json（超时/重试/批次/预算等阈值）
+├─ reason/      原因码表 <型号>.json（seal）
+├─ telemetry/   遥测通道表 <型号>.json（seal）
+└─ logs/        持久日志（导出 zip 的来源）
+
+%LOCALAPPDATA%\bt-debug-visualizer\runtime.json
+  { pid, port, token, version, started_at_ms, mock }  ← CLI/浏览器发现后端的唯一入口
+```
+
+- 端口默认随机（`--port 0`），只绑 `127.0.0.1`；`runtime.json` 原子写入并尽量收紧 ACL。
+- 一次性 token 只用于**首屏 URL** 引导，随后通过 `Set-Cookie: btdv_token=…; HttpOnly; SameSite=Strict` 维持会话，之后不再出现在任何请求 URL 里。
+- 单实例由 Windows 命名互斥锁保证；重复 `serve` 返回 4 号退出码。
+
+### 安全模型（R34）
+
+| 措施 | 说明 |
+|---|---|
+| 仅回环 | 监听地址固定 `127.0.0.1`，不提供任何对外网卡绑定选项 |
+| 一次性 token | 启动生成，写入 `runtime.json`；仅用于首次导航换 Cookie |
+| Cookie | `HttpOnly` + `SameSite=Strict`，前端 JS 读不到 |
+| Origin 白名单 | WS 握手校验来源，阻止跨站页面连本地后端 |
+| 文件权限 | `runtime.json` 尽量 ACL 收紧到当前用户（best effort，失败不致命） |
+| 配置完整性 | pdef/reason/telemetry/gate 全部 CRC32 seal，篡改即拒绝启动 |
+
 ## 交给 AI 的入口
 1. 先读 `docs/AGENT_PROMPT.md`（执行提示词：选型、协议语义、阶段任务、验收标准）。
 2. 需求唯一来源：`docs/requirements-v1.2.pdf`（R1–R34 / V1–V27 / AC-01–AC-45）。
@@ -11,18 +141,22 @@ Windows 10/11 上通过经典蓝牙 SPP（虚拟 COM 口）对小车 / 陀螺仪
 
 ## 目录
 ```
+app.cmd               一键启动 / 一键停止（双击可用；内部调用 app.ps1）
+app.ps1               launcher：start / stop / restart / status / open / logs
 docs/                 需求、借鉴调研、Agent 执行提示词
 design/prototype/     已定稿的可交互界面原型（单文件 HTML，离线可开）
 design/DESIGN.md      设计规范：色值、间距、组件、交互约定
 frontend/             Vue 3 + Vite + TS 骨架（已能 pnpm build），tokens.css 已从原型提取
-backend/              Rust workspace：L1 framing、L2 protocol、transport（SPP/Mock）、device 状态机、
+backend/              Rust workspace：L1 framing、L2 protocol、transport（SPP/BLE/Mock）、device 状态机、
                       errors 错误码表、logging、pdef（含业务类型叠加）、store（双槽配置）、
                       gate（门禁规则）、validate（校验层）、bt-debugd（HTTP/WS/CLI/自检）
-config.sample/        配置目录结构样例（R7；gate/ 规则、pdef 25 项 car 表、reason/ 原因码表、telemetry/ 通道表均已 seal）
+config.sample/        配置目录结构样例（R7；gate/ 规则、pdef 25 项 car 表（HC-05 与 BT24 各一套）、reason/ 原因码表、telemetry/ 通道表均已 seal）
 fixtures/             样本帧 .bin（合法/CRC 错/超长/非法 COBS/粘包/分包/垃圾前导 + 金样帧）
 docs/appendix-a-draft.md  协议附录 A **v1.2**（T3/T4/T6 + LIST/STATE/PING/HEARTBEAT/通道遥测 + 14 组金样帧 + 与 v1.1 差异）
 docs/gate-rules.md    门禁规则文件规范（T7）
 docs/firmware-notes.md    固件/装配说明（T2 串口与 HC-05 AT 设置、T5 表、金样帧）
+docs/zs-040-device-side.md ZS-040（下位机/发送方）配置：AT 序列与判型、接线、发送调度、应答/去重、联调排障
+docs/bt24-ble-link.md     DX-BT24 BLE 整条调试链：模块 AT 配置、上位机 BLE 链路、参数/遥测表、联调与排障
 docs/error-codes.md   由 errors crate 生成的错误码表（42 个码）
 docs/test-cases.md    AC 用例清单与阶段执行记录
 docs/open-issues.md   未决问题：真机项 / 待固件确认 / 后续增强
@@ -41,6 +175,40 @@ scripts/check.sh      构建机自检（build/test/pnpm build；firmware 缺失�
 | 验收 | 阶段一~三通过项保持；阶段四新增通过：AC-14（第 9 项拒绝注入）、AC-23（30 min 模拟压测；8 h 见 OI-10）、AC-24、AC-26、AC-27、AC-28、AC-29、AC-32、AC-33、AC-34、AC-38；仍部分通过/待真机：AC-10、AC-16、AC-17、AC-22、AC-37。详见 `docs/test-cases.md` §2.9–2.10 与 `docs/hw-validation.md` |
 
 ## 快速开始
+
+### 一键启动 / 一键停止（推荐）
+
+仓库根目录的 `app.cmd` 双击即用：**没运行就启动，正在运行就停止**。
+
+```powershell
+.\app.cmd                 # 双击或直接执行：切换 启动 / 停止
+.\app.cmd start           # 启动（自动编译、自动准备配置目录、自动开浏览器）
+.\app.cmd stop            # 停止
+.\app.cmd restart         # 重启
+.\app.cmd status          # 查看 PID / 端口 / URL
+.\app.cmd open            # 只打开浏览器（不重启后端）
+.\app.cmd logs            # 查看后端控制台日志尾部
+```
+
+`app.ps1` 接受更多参数：
+
+```powershell
+.\app.ps1 start -Com COM5 -Model HC-05 -Business car   # 连真实 SPP 串口
+.\app.ps1 start -Real                                  # 不自动连链路，进 UI 后手动连接
+.\app.ps1 start -NoBuild -NoBrowser -Port 8791         # 跳过编译 / 不开浏览器 / 固定端口
+.\app.ps1 start -ConfigDir D:\btcfg                    # 指定配置目录
+```
+
+启动脚本做四件事：`cargo build -p bt-debugd` → `pnpm build` → 首次运行把 `config.sample/` 复制到
+`%LOCALAPPDATA%\bt-debug-visualizer\config` → 后台启动 `bt-debugd serve` 并等待 `runtime.json` 就绪后打印 URL。
+控制台输出重定向到 `%LOCALAPPDATA%\bt-debug-visualizer\logs\daemon.out.log` / `daemon.err.log`。
+
+> - 后端已在运行时，`start` 不会重新编译（exe 被 Windows 锁定），只打印并打开现有 URL；改完代码请用 `restart`。
+> - 前端只在 `frontend/src`、`package.json`、`vite.config.ts` 比 `frontend/dist` 新时才重建，强制重建加 `-Force`。
+> - 后端跑在独立的隐藏控制台里，关闭启动器窗口不会中断采集；停止请用 `app.cmd stop`。
+
+### 手动分步
+
 ```bash
 # 前端
 cd frontend && pnpm install && pnpm approve-builds && pnpm dev
@@ -50,6 +218,9 @@ cd frontend && pnpm build                    # 产物 frontend/dist，后端默�
 cd backend && cargo build && cargo test
 cargo run -p bt-debugd -- serve --sim --model HC-05 --business car --config-dir <配置目录> --no-open
 #   启动日志会打印带一次性 token 的 URL；--mock-file 仅回放字节，不响应请求
+cargo run -p bt-debugd -- ble-scan                      # 扫描 BLE 模组（DX-BT24 等），列出名称/MAC/RSSI
+cargo run -p bt-debugd -- serve --ble BT24 --model BT24 --business car --no-open
+#   BLE 链路：--ble 接受设备名或 MAC；非 BT24 UUID 用 --ble-service/--ble-notify/--ble-write 覆盖
 cargo run -p bt-debugd -- status
 cargo run -p bt-debugd -- read POS_KP                # 经运行中的后端回读（AC-32）
 cargo run -p bt-debugd -- write POS_KP 3.2           # 下发并回读校验

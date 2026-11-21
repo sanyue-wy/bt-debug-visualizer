@@ -9,7 +9,8 @@
 
 | 项 | 要求 |
 |---|---|
-| 蓝牙模组 | HC-05（SPP），或 JDY-31 / HC-04；固件已烧录，UTX/RX 与 MCU 交叉连接 |
+| 蓝牙模组 | HC-05（SPP），或 JDY-31 / HC-04 / ZS-040（HC-05 系；HC-06 克隆判型见 `docs/zs-040-device-side.md`）；固件已烧录，UTX/RX 与 MCU 交叉连接 |
+| BLE 模组（可选） | DX-BT24 / BT24-M（BLE，非 SPP）：**无虚拟 COM 口**，`serve --ble <名称\|MAC>`；AT 与带宽见 `docs/bt24-ble-link.md`。HV-05 的 `--com COMx` 步骤对它不适用 |
 | 串口参数 | 115200 / 8 / 1 / None / 无流控（T2）；模组侧用 `AT+UART?` 核对 |
 | 主机 | Windows 11；蓝牙已打开；设备出现在「设置 → 蓝牙和其他设备 → 更多蓝牙设置 → COM 端口」 |
 | 后端 | `bt-debugd serve --com COMx --model HC-05 --business car`；启动日志给出 `http://127.0.0.1:<port>/?t=...` |
@@ -171,6 +172,62 @@
 | 日期 | 真机/模拟 | 时长 | 断连 | 写/读失败 | CRC 错误 | 基线 RSS | 最终 RSS | 增长 | RESULT |
 |---|---|---|---|---|---|---|---|---|---|
 |  |  |  |  |  |  |  |  |  |  |
+
+---
+
+## HV-11 DX-BT24 BLE 全链路（2026-11-21，真机）
+
+BLE 链路不是 SPP 的替代品：模组是 BLE 5.1 透传从机，PC 侧**没有虚拟 COM 口**，字节经 GATT
+`FFE0/FFE1/FFE2` 通知与写入收发。AT 配置、带宽预算与排障步骤见 `docs/bt24-ble-link.md`。
+
+**前置条件**
+
+- 模组串口已改为 **115200**（`AT+BAUD7`，出厂 9600）；AT 只在**上电且未连接**时生效，改完必须断电重上电。
+- MCU `User/APP/debug_config.h` 中 `DEBUG_VISION_ENABLE == 1`，否则 `btdbg`（HELLO/0x42/0x41）不参与编译。
+- 主机蓝牙开启，模组未被其他主机占用；`bt-debugd ble-scan` 能看到该 MAC。
+
+**步骤**
+
+1. `bt-debugd serve --ble <MAC|名称> --model BT24 --business car --dist frontend/dist`；
+   日志应出现 `transport connected` → `hello completed`（HELLO 应答 < 100 ms）。
+2. 保持界面在「电机 PID」页 20–30 min；期间做单项写、越界/步长拦截、`读取全部`、回读差异、整组下发。
+3. 记录 `/metrics` 的 `bytes_rx / frames_rx / frame_errors / crc_errors / telemetry_frames`。
+4. 整板**断电重上电**（只按 NRST 不会让模组掉电，BLE 不会断开，测不到重连路径）。
+
+**判据**
+
+- HELLO < 100 ms；0x42 心跳 1 Hz（抖动 ±50 ms）；0x41 每个通道 50 Hz、帧间隔 20 ms 恒定。
+- `frame_errors = 0`、`crc_errors = 0`；设备时间戳单调、无回退。
+- 断电重上电：3 s 看门狗 → 5006 → 自动重连（≤ 3 × 2 s）→ HELLO 成功 → 0x42/0x41 恢复。
+- 前端主线程不出现 > 50 ms 的 long task（真实 450 样本/s 的回归项）。
+
+**实测记录（2026-11-21）**
+
+| 项 | 结果 |
+|---|---|
+| 模组 / 地址 | DX-BT24 / `48:87:2D:C0:BE:E0`，AT 已固化 115200（永久） |
+| UID / proto / fw | `39022202250031524B413836` / `0x0100` / 2 |
+| HELLO | ~60 ms |
+| 25 min 连续连接 | `bytes_rx` 4,185,713、`frames_rx` 150,626、`frame_errors` 0、`crc_errors` 0、断连 0 |
+| 帧构成（25 min） | 0x41 = 148,656 帧 / 670,302 样本；0x42 = 1,486（≈1 Hz）；0x81 = 1；0x90/0x91/0x92/0xA1 共 176 |
+| 遥测时序 | 每通道 50.0 Hz，`ts` 步长恒为 20 ms，设备时间与墙钟比 0.9996–0.9997 |
+| 参数链路 | 7 项读取；POS_KP 2.40→2.50→2.40 回读一致（109–149 ms）；越界 3002（POS_KP 9/11、GYRO_FILT 3）；步长 2007（2.432）；`读取全部` 25 项；回读差异 0；整组下发 6/6、770 ms、版本 v1→v2 |
+| 断链恢复 | 12:44:43 看门狗 5006（复位）→ 12:44:45 第 1 次重连扫描超时（模组仍在重启）→ 12:44:55 第 2 次成功 → 12:45:00.8 HELLO 完成（复位后约 17 s，含 8 s 扫描窗口） |
+| 前端性能 | 修复后 8 s 窗口 0 个 long task；后端 11:25:45 之后无 `frontend is slow` 丢弃 |
+
+**已发现并修复的上位机问题**
+
+1. 曲线重绘与环形缓冲裁剪把主线程打满（真实 450 样本/s）：`LiveChart` 节流到 ~12 Hz，`device.ts`
+   由「每样本 `splice(0,1)`」改为每 600 点裁一次；后端 `telemetry batch dropped` 归零。
+2. BLE 打开失败沿用了 SPP 的「串口打开失败」文案：新增 `TransportError::hint()` 区分 BLE/SPP。
+3. `/metrics` 的 `bytes_tx` 从未累加（恒为 0）：改为在写成功后计数。
+
+**遗留（非缺陷，待固件确认）**
+
+- 本版固件 `s_cfg.save_pset_ver = NULL`、`s_cfg.pset_ver = 0`，所以设备 `pset_ver` 每次上电都是 0。
+  上位机按 `pset_ver == 0 → 视为无参数集、不做版本比对` 处理（`may_download_group` 放行），
+  因此断电后本地 v2 与设备 0 不会锁死整组下发；若固件补上 Flash 持久化，这条自动变为真实比对。
+- 断电后 RAM 参数回默认（POS_KP 2.4 等），与 pdef 的 `persistence: "ram"` 一致。
 
 ---
 

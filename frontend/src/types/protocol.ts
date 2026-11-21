@@ -153,6 +153,14 @@ export interface PortInfo {
   product: string | null
 }
 
+/** One BLE peripheral from `link.scan_ble` (DX-BT24 and similar transparent modules). */
+export interface BleDeviceInfo {
+  name: string | null
+  address: string
+  rssi: number | null
+  advertisesService: boolean
+}
+
 export interface HostError {
   code: number
   message: string

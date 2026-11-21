@@ -202,14 +202,26 @@ impl Actor {
     fn senders(&self) -> (impl FnMut(&[u8]) -> Result<(), String>, impl FnMut(&[u8]) -> Result<(), String>) {
         let a = self.device.clone();
         let b = self.device.clone();
+        let ma = self.metrics.clone();
+        let mb = self.metrics.clone();
         (
             move |w: &[u8]| {
                 tracing::debug!(target: "wire", dir = "tx", hex = %hex(w), len = w.len(), "frame");
-                a.lock().unwrap().write(w).map_err(|e| e.to_string())
+                let out = a.lock().unwrap().write(w).map_err(|e| e.to_string());
+                // Count only bytes that actually reached the link, so `/metrics` (AC-23) shows
+                // real TX volume; `bytes_rx` is counted in the pipeline for the same reason.
+                if out.is_ok() {
+                    Metrics::inc(&ma.bytes_tx, w.len() as u64);
+                }
+                out
             },
             move |w: &[u8]| {
                 tracing::debug!(target: "wire", dir = "tx", hex = %hex(w), len = w.len(), "frame");
-                b.lock().unwrap().write(w).map_err(|e| e.to_string())
+                let out = b.lock().unwrap().write(w).map_err(|e| e.to_string());
+                if out.is_ok() {
+                    Metrics::inc(&mb.bytes_tx, w.len() as u64);
+                }
+                out
             },
         )
     }

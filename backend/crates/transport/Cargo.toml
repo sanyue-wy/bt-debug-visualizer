@@ -11,6 +11,10 @@ framing = { path = "../framing" }
 protocol = { path = "../protocol" }
 thiserror.workspace = true
 serde_json.workspace = true
+btleplug.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -188,8 +188,9 @@ pub async fn run(
                     TransportEvent::Disconnected => tracing::warn!(target: "audit", link = %name, "transport disconnected"),
                     TransportEvent::Error(e) => {
                         let info = e.info();
-                        tracing::error!(target: "audit", code = e.code(), layer = info.layer.label(), "{} | 建议: {}", info.meaning, info.action);
-                        let _ = bus.send(ServerEvent::Notice { code: e.code(), message: info.meaning, action: info.action });
+                        let (meaning, action) = e.hint();
+                        tracing::error!(target: "audit", code = e.code(), layer = info.layer.label(), "{} | 建议: {} | 详情: {}", meaning, action, e);
+                        let _ = bus.send(ServerEvent::Notice { code: e.code(), message: meaning, action });
                     }
                 }
                 client.set_link(connected);

@@ -42,7 +42,7 @@
 | ID | 问题 | 现状 | 计划 |
 |---|---|---|---|
 | OI-12 | 自动整定 | `session::autotune`（`AutoTuner` trait、`UnsupportedTuner`、`unsupported()` → 2004）有单测；无算法、未接入下发表 | 后续版本实现算法，不改动下发表 |
-| OI-13 | BLE 主链路 | 首版只做 SPP；`BluetoothTransport` trait 可容纳 `btleplug` | 若 SPP 在目标系统不稳定再评估（R23 风险项） |
+| OI-13 | BLE 主链路 | **真机通过（2026-11-21，DX-BT24）**：`transport::ble`（btleplug 0.13，WinRT 栈），`serve --ble <名称\|MAC>`、`ble-scan`、界面「设置 → BLE 模组」；GATT FFE0/FFE1 默认，UUID 可覆盖；MTU 分片与断线检测。25 min 连续连接 0 帧错/0 CRC 错/0 断连，50 Hz×2ch + 1 Hz 心跳，断电复位后自动重连并 HELLO 成功（约 17 s，含 8 s 扫描窗口）。数据见 `docs/hw-validation.md` HV-11 | 剩余：8 h 长跑与 Windows 上行吞吐正式测量（手册未给，按 `docs/bt24-ble-link.md` §6.3）；DX-BT24-M 不能改波特率，需接受 9600 |
 | OI-14 | 参数集 zip 导入/导出 UI | `store` 已实现 zip + manifest 与 zip-slip 防护；尚无前端入口。`zip` 9.5.1、仅 `deflate-flate2-zlib-rs`；导入仅支持 Stored/Deflated | 按需补 CLI/UI；若需 bzip2/zstd 再按需加特性 |
 | OI-15 | 日志回放的“结构化入口”格式 | 已实现：`POST /api/replay`、WS `debug.inject_l2`、`bt-debugd replay <file|->`；字节行与 `{cmd,seq,payloadHex}`/`{hex}` 可混用 | 固件日志格式若有规定，按实际扩展解析器 |
 

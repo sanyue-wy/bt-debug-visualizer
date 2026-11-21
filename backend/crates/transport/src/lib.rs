@@ -1,11 +1,22 @@
-//! Transport layer (R4, R23, V21): one byte-stream interface for SPP now and BLE later.
+//! Transport layer (R4, R23, V21): one byte-stream interface for SPP, BLE and mocks.
 //!
 //! `serialport` is confined to a dedicated OS thread. That thread owns the port, does the
 //! blocking reads with a short timeout, and drains a write queue; tokio never blocks on it.
 //! Data and state are pushed out through callbacks, which upper layers wire into channels.
 //!
+//! The BLE transport (transparent modules such as DX-BT24) lives in [`ble`]. It presents the
+//! same byte-stream contract: GATT notifications are fed to `on_data` unchanged, and frames
+//! written by the upper layer are split at MTU size. Frame boundaries are not preserved, which
+//! is exactly what the L1 deframer upstream expects.
+//!
 //! The mock transport replays a captured byte stream from a file (R4 "模拟型号") so the whole
 //! pipeline can be exercised without hardware (AC-04, AC-31).
+
+mod ble;
+pub use ble::{
+    BleConfig, BleDeviceInfo, BleTransport, BT24_NOTIFY, BT24_SERVICE, BT24_WRITE, BT24_WRITE_ONLY,
+    is_mac, list_ble_devices, sig_uuid,
+};
 
 use errors::{
     ErrorDef, CONNECT_TIMEOUT, NOT_CONNECTED, PORT_LOST, PORT_OPEN_FAILED, PORT_WRITE_FAILED,
@@ -65,6 +76,9 @@ pub fn list_ports() -> Result<Vec<PortInfo>, TransportError> {
 pub enum TransportError {
     #[error("5004 serial port open failed: {0}")]
     OpenFailed(String),
+    /// BLE shares the 5004 code but must not talk about serial ports in the message.
+    #[error("5004 BLE link open failed: {0}")]
+    BleOpenFailed(String),
     #[error("5008 serial port write failed: {0}")]
     WriteFailed(String),
     #[error("5009 not connected")]
@@ -82,7 +96,7 @@ pub enum TransportError {
 impl TransportError {
     pub fn code(&self) -> u16 {
         match self {
-            TransportError::OpenFailed(_) => PORT_OPEN_FAILED,
+            TransportError::OpenFailed(_) | TransportError::BleOpenFailed(_) => PORT_OPEN_FAILED,
             TransportError::WriteFailed(_) => PORT_WRITE_FAILED,
             TransportError::NotConnected => NOT_CONNECTED,
             TransportError::ConnectTimeout => CONNECT_TIMEOUT,
@@ -94,6 +108,21 @@ impl TransportError {
 
     pub fn info(&self) -> &'static ErrorDef {
         lookup(self.code()).expect("transport codes are in ERROR_TABLE")
+    }
+
+    /// Operator-facing wording for the audit log and the UI. Code 5004 is shared with SPP,
+    /// so a BLE failure must not tell the operator to check a serial port.
+    pub fn hint(&self) -> (&'static str, &'static str) {
+        match self {
+            TransportError::BleOpenFailed(_) => (
+                "BLE 链路打开失败",
+                "确认模组上电、未被其他主机连接、名称/MAC 正确；UUID 不同时用 --ble-notify/--ble-write 覆盖",
+            ),
+            _ => {
+                let info = self.info();
+                (info.meaning, info.action)
+            }
+        }
     }
 }
 
@@ -117,8 +146,8 @@ pub trait BluetoothTransport: Send {
     fn name(&self) -> &str;
 }
 
-type DataCb = Box<dyn FnMut(&[u8]) + Send>;
-type StateCb = Box<dyn FnMut(TransportEvent) + Send>;
+pub(crate) type DataCb = Box<dyn FnMut(&[u8]) + Send>;
+pub(crate) type StateCb = Box<dyn FnMut(TransportEvent) + Send>;
 
 // ---------------------------------------------------------------------------
 // SPP
@@ -1028,12 +1057,14 @@ impl Drop for SimTransport {
 #[derive(Debug, Clone)]
 pub enum TransportKind {
     Spp { port: String, params: SerialParams },
+    Ble { config: BleConfig },
     Mock { config: MockConfig },
 }
 
 pub fn create(kind: TransportKind) -> Box<dyn BluetoothTransport> {
     match kind {
         TransportKind::Spp { port, params } => Box::new(SppTransport::new(port, params)),
+        TransportKind::Ble { config } => Box::new(BleTransport::new(config)),
         TransportKind::Mock { config } => Box::new(MockTransport::new(config)),
     }
 }
