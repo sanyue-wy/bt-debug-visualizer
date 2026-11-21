@@ -161,6 +161,15 @@ export interface BleDeviceInfo {
   advertisesService: boolean
 }
 
+/** Settings → 设备快捷启动 entry (`<config>/devices.json`). */
+export interface DevicePreset {
+  id: string
+  name: string
+  model: string
+  kind: 'sim' | 'com' | 'ble'
+  target: string
+}
+
 export interface HostError {
   code: number
   message: string

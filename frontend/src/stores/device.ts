@@ -4,6 +4,7 @@ import { close, connect, isOpen, onEvent, request } from '../api/ws'
 import type {
   BatchOutcome,
   BleDeviceInfo,
+  DevicePreset,
   DiffReport,
   ModelTable,
   ParamMeta,
@@ -123,8 +124,16 @@ export const useDevice = defineStore('device', () => {
     applyTheme()
   }
 
+  /** Some backend errors already carry the code in the message (e.g. "5004 BLE …"); don't repeat it. */
+  function errText(e: { code: number; message: string }) {
+    const prefix = `${e.code} `
+    return e.message.startsWith(prefix) ? e.message : `${prefix}${e.message}`
+  }
+
   let toastId = 0
   function toast(kind: Toast['kind'], text: string, detail?: string) {
+    // Auto-reconnect retries can report the same failure every few seconds; keep one.
+    if (toasts.value.some((t) => t.kind === kind && t.text === text && t.detail === detail)) return
     const id = ++toastId
     toasts.value.push({ id, kind, text, detail })
     setTimeout(() => {
@@ -343,7 +352,7 @@ export const useDevice = defineStore('device', () => {
     return withBusy(`write:${id}`, async () => {
       const r = await request<WriteOutcome>('param.write', { id, value }, 5000)
       if (!r.ok) {
-        toast('err', `${id} 下发被拒绝`, `${r.error.code} ${r.error.message}`)
+        toast('err', `${id} 下发被拒绝`, errText(r.error))
         return null
       }
       await refresh()
@@ -355,7 +364,7 @@ export const useDevice = defineStore('device', () => {
     return withBusy(`group:${group}`, async () => {
       const r = await request<BatchOutcome>('param.write_group', { group, values: valuesToWrite }, 60_000)
       if (!r.ok) {
-        toast('err', `${group} 下发失败`, `${r.error.code} ${r.error.message}`)
+        toast('err', `${group} 下发失败`, errText(r.error))
         return null
       }
       lastBatch.value = r.data
@@ -368,7 +377,7 @@ export const useDevice = defineStore('device', () => {
     return withBusy('diff', async () => {
       const r = await request<DiffReport>('param.diff', {}, 40_000)
       if (!r.ok) {
-        toast('err', '回读差异失败', `${r.error.code} ${r.error.message}`)
+        toast('err', '回读差异失败', errText(r.error))
         return null
       }
       diff.value = r.data
@@ -395,7 +404,7 @@ export const useDevice = defineStore('device', () => {
   async function createSet(name: string) {
     const r = await request<{ name: string; version: number }>('pset.create', { name })
     if (!r.ok) {
-      toast('err', '新建参数集失败', `${r.error.code} ${r.error.message}`)
+      toast('err', '新建参数集失败', errText(r.error))
       return false
     }
     toast('ok', `已新建参数集「${r.data.name}」`, `版本 ${r.data.version}`)
@@ -448,7 +457,7 @@ export const useDevice = defineStore('device', () => {
   async function setRate(hz: number) {
     const r = await request<{ hz: number }>('report_rate.set', { hz })
     if (!r.ok) {
-      toast('err', '上报频率设置失败', `${r.error.code} ${r.error.message}`)
+      toast('err', '上报频率设置失败', errText(r.error))
       return
     }
     toast('ok', `上报频率 ${r.data.hz} Hz`)
@@ -460,7 +469,7 @@ export const useDevice = defineStore('device', () => {
     const r = await request<{ status: string }>('calib.zero', { mask })
     if (!r.ok) {
       calib.value = { phase: 'idle' }
-      toast('err', '零偏校准失败', `${r.error.code} ${r.error.message}`)
+      toast('err', '零偏校准失败', errText(r.error))
       return
     }
     if (r.data.status === 'done') calib.value = { phase: 'done', mask }
@@ -479,7 +488,7 @@ export const useDevice = defineStore('device', () => {
     if (!ok) return
     const r = await request<{ saved: boolean }>('flash.save')
     if (!r.ok) {
-      toast('err', '保存到 Flash 失败', `${r.error.code} ${r.error.message}`)
+      toast('err', '保存到 Flash 失败', errText(r.error))
       return
     }
     toast('ok', '已保存到设备 Flash')
@@ -496,7 +505,7 @@ export const useDevice = defineStore('device', () => {
     try {
       const r = await request<BleDeviceInfo[]>('link.scan_ble', { timeoutMs }, timeoutMs + 20_000)
       if (r.ok) bleDevices.value = r.data
-      else toast('err', 'BLE 扫描失败', `${r.error.code} ${r.error.message}`)
+      else toast('err', 'BLE 扫描失败', errText(r.error))
     } finally {
       bleScanning.value = false
     }
@@ -508,7 +517,7 @@ export const useDevice = defineStore('device', () => {
     const timeout = kind === 'ble' ? 60_000 : 30_000
     const r = await request<{ status: string }>('link.connect', payload, timeout)
     if (!r.ok) {
-      toast('err', '连接失败', `${r.error.code} ${r.error.message}`)
+      toast('err', '连接失败', errText(r.error))
       return false
     }
     await refresh()
@@ -518,6 +527,60 @@ export const useDevice = defineStore('device', () => {
   async function disconnectLink() {
     await request('link.disconnect')
     await refresh()
+  }
+
+  /** Device presets live in the config dir, not localStorage (the port changes on relaunch). */
+  async function getDevicePresets(): Promise<DevicePreset[] | null> {
+    const r = await request<DevicePreset[]>('device.presets.get')
+    if (!r.ok) {
+      toast('err', '读取启动项失败', errText(r.error))
+      return null
+    }
+    return r.data
+  }
+  async function setDevicePresets(list: DevicePreset[]): Promise<boolean> {
+    const r = await request<{ saved: number }>('device.presets.set', { presets: list })
+    if (!r.ok) {
+      toast('err', '保存启动项失败', errText(r.error))
+      return false
+    }
+    return true
+  }
+
+  /** Settings → 设备快捷启动: restart the backend for another model/link and follow it. */
+  const relaunching = ref(false)
+  async function relaunchDevice(p: { model: string; kind: 'sim' | 'com' | 'ble'; target?: string }) {
+    if (relaunching.value) return false
+    relaunching.value = true
+    try {
+      const r = await request<{ url: string; pid: number }>('device.relaunch', p, 20_000)
+      if (!r.ok) {
+        toast('err', '启动设备失败', errText(r.error))
+        return false
+      }
+      const url = r.data.url
+      // The old backend answers first, then exits; the replacement waits for its PID.
+      // Poll until it answers, then let the new origin set its own token cookie.
+      const deadline = Date.now() + 20_000
+      let ready = false
+      while (Date.now() < deadline) {
+        try {
+          await fetch(url, { mode: 'no-cors', cache: 'no-store' })
+          ready = true
+          break
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 300))
+        }
+      }
+      if (!ready) {
+        toast('err', '启动超时', '新后端未在 20 s 内就绪；查看 logs/daemon.relaunch.err.log')
+        return false
+      }
+      location.replace(url)
+      return true
+    } finally {
+      relaunching.value = false
+    }
   }
 
   async function savePerf(next: Performance) {
@@ -625,6 +688,10 @@ export const useDevice = defineStore('device', () => {
     listPorts,
     connectLink,
     disconnectLink,
+    relaunchDevice,
+    relaunching,
+    getDevicePresets,
+    setDevicePresets,
     savePerf,
     toggleTheme,
     setAccent,

@@ -4,6 +4,7 @@ rem  bt-debug-visualizer - one-click launcher
 rem  No arguments : start if stopped, stop if running (toggle)
 rem  Arguments    : start | stop | restart | status | open | logs
 rem  Examples     : app.cmd start -Com COM5
+rem                 app.cmd start -Ble 48:87:2D:C0:BE:E0
 rem                 app.cmd start -NoBuild -NoBrowser -Port 8791
 rem  All real work happens in app.ps1 next to this file.
 rem ---------------------------------------------------------------------------

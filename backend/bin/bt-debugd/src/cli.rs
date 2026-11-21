@@ -186,6 +186,9 @@ pub struct ServeArgs {
     /// 业务类型，可重复（如 --business gyro --business car）
     #[arg(long = "business")]
     pub business: Vec<String>,
+    /// 内部参数：等待该进程退出后再启动（设置页“设备快捷启动”重启后端时使用）。
+    #[arg(long, hide = true)]
+    pub wait_pid: Option<u32>,
 
     // ---- simulated firmware (only meaningful with --sim) ----------------------------------
     /// 模拟固件的“Flash”文件：SAVE 与 PSET_VERSION 写入这里
@@ -747,6 +750,31 @@ async fn soak_async(args: SoakArgs) -> i32 {
     .await
 }
 
+/// Wait until `pid` exits (or the timeout elapses). Used by `serve --wait-pid`.
+#[cfg(windows)]
+fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            // Already gone (or access denied: nothing to wait for).
+            return true;
+        }
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let result = WaitForSingleObject(handle, ms);
+        CloseHandle(handle);
+        result == WAIT_OBJECT_0
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_process_exit(_pid: u32, _timeout: std::time::Duration) -> bool {
+    true
+}
+
 fn serve_command(args: ServeArgs) -> i32 {
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
@@ -759,6 +787,15 @@ fn serve_command(args: ServeArgs) -> i32 {
 }
 
 async fn serve_async(args: ServeArgs) -> i32 {
+    // Settings → 设备快捷启动 starts the replacement process slightly before the old one
+    // has finished shutting down (BLE disconnect, log flush). Wait here instead of racing
+    // the single-instance mutex or the module's GATT link.
+    if let Some(pid) = args.wait_pid {
+        if !wait_for_process_exit(pid, std::time::Duration::from_secs(20)) {
+            eprintln!("等待旧后端进程 {pid} 退出超时");
+            return EXIT_SERVE_FAILED;
+        }
+    }
     // Built before any field of `args` is moved out (it is passed by reference).
     let sim = match build_sim_options(&args) {
         Ok(sim) => sim,
@@ -836,12 +873,20 @@ async fn serve_async(args: ServeArgs) -> i32 {
         }
     };
 
-    let token = match crate::security::generate_token() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("生成一次性 token 失败: {e}");
-            return EXIT_SERVE_FAILED;
-        }
+    // A relaunched backend receives its fresh token through the environment, so the new
+    // URL can be handed to the page before this process exits. Never trust other values.
+    let token = match std::env::var("BTDV_RELAUNCH_TOKEN")
+        .ok()
+        .filter(|t| t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        Some(t) => t,
+        None => match crate::security::generate_token() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("生成一次性 token 失败: {e}");
+                return EXIT_SERVE_FAILED;
+            }
+        },
     };
 
     let listener = match server::bind_loopback(args.port).await {
@@ -904,11 +949,22 @@ async fn serve_async(args: ServeArgs) -> i32 {
         tracing::warn!(target: "audit", "--ble 与 --com 同时给出，使用 --ble");
     }
     if let Some(spec) = initial {
-        match app.connect_link(spec).await {
+        let retry = matches!(spec, server::LinkSpec::Ble(_));
+        match app.connect_link(spec.clone()).await {
             Ok(()) => tracing::info!(target: "audit", port, "link opened and handshake started"),
             Err((code, message)) => {
                 tracing::error!(target: "audit", code, "链路打开失败: {message}");
                 eprintln!("链路打开失败: {message}（后端继续运行，可在界面重连）");
+                if retry {
+                    // A relaunched backend often scans while the module is still dropping the
+                    // old GATT link; retry quietly in the background instead of giving up.
+                    server::spawn_startup_retry(
+                        app.clone(),
+                        spec,
+                        10,
+                        std::time::Duration::from_secs(5),
+                    );
+                }
             }
         }
     }

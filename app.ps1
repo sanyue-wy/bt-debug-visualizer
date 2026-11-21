@@ -15,6 +15,13 @@
 .PARAMETER Com
     连接真实 SPP 串口，例如 -Com COM5。给出后不再使用 --sim。
 
+.PARAMETER Ble
+    连接 BLE 透传模组（DX-BT24 等），参数为设备名或 MAC，例如
+    -Ble 48:87:2D:C0:BE:E0。给出后不再使用 --sim，且默认型号为 BT24。
+
+.PARAMETER Model
+    参数表型号，默认 HC-05；指定 -Ble 时默认 BT24。
+
 .PARAMETER Real
     不使用模拟固件，也不自动连链路；启动后在界面里手动连接。
 
@@ -37,6 +44,9 @@
     .\app.ps1 start -Com COM5
 
 .EXAMPLE
+    .\app.ps1 start -Ble 48:87:2D:C0:BE:E0
+
+.EXAMPLE
     .\app.ps1 start -NoBuild -Port 8791 -NoBrowser
 #>
 [CmdletBinding()]
@@ -46,6 +56,7 @@ param(
     [string]$Action = 'toggle',
 
     [string]$Com,
+    [string]$Ble,
     [string]$Model = 'HC-05',
     [string[]]$Business = @('car'),
     [string]$ConfigDir,
@@ -62,6 +73,14 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($Com -and $Ble) {
+    throw ' -Com 与 -Ble 只能选一个：SPP 串口和 BLE 模组是两条不同的链路。'
+}
+# -Ble 默认按 DX-BT24 的参数表启动；显式给了 -Model 时以调用者为准。
+if ($Ble -and -not $PSBoundParameters.ContainsKey('Model')) {
+    $Model = 'BT24'
+}
 
 # 交互式控制台保持系统编码（中文正常显示）；被重定向/管道捕获时统一输出 UTF-8。
 if ([Console]::IsOutputRedirected) {
@@ -276,7 +295,9 @@ function Start-Backend {
         '--port', "$Port",
         '--no-open'
     )
-    if ($Com) {
+    if ($Ble) {
+        $arguments += @('--ble', $Ble)
+    } elseif ($Com) {
         $arguments += @('--com', $Com)
     } elseif (-not $Real) {
         $arguments += '--sim'
@@ -301,7 +322,7 @@ function Start-Backend {
         $commandLine
     )
 
-    Write-Step "启动 bt-debugd（$(if ($Com) { "COM=$Com" } elseif ($Real) { '真实链路/手动连接' } else { '模拟固件' })）"
+    Write-Step "启动 bt-debugd（$(if ($Ble) { "BLE=$Ble" } elseif ($Com) { "COM=$Com" } elseif ($Real) { '真实链路/手动连接' } else { '模拟固件' })）"
     Start-Process -FilePath $wrapper -WindowStyle Hidden | Out-Null
 
     Write-Step '等待后端就绪…'
@@ -381,6 +402,7 @@ function Get-LaunchMode {
     if (Test-Path -LiteralPath $wrapper) {
         $text = Get-Content -LiteralPath $wrapper -Raw -ErrorAction SilentlyContinue
         if ($text) {
+            if ($text -match '--ble\s+"?([^\s"]+)') { return "BLE $($Matches[1])" }
             if ($text -match '--com\s+"?([^\s"]+)') { return "SPP $($Matches[1])" }
             if ($text -match '--mock-file') { return 'mock-file' }
             if ($text -match '--sim') { return 'sim (模拟固件)' }

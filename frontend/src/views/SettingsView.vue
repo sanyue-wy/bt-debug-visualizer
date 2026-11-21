@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useDevice } from '../stores/device'
-import type { Performance } from '../types/protocol'
+import type { DevicePreset, Performance } from '../types/protocol'
 
 const dev = useDevice()
 const rate = reactive({ hz: dev.reportHz || 20 })
@@ -63,6 +63,65 @@ function connectBleManual() {
   if (bleManualValid.value) connectBle(bleManual.value.trim())
 }
 
+// --- 设备快捷启动: model + link presets, started by restarting the backend ---------------
+type PresetKind = 'sim' | 'com' | 'ble'
+const presets = ref<DevicePreset[]>([])
+const presetDraft = reactive<{ name: string; model: string; kind: PresetKind; target: string }>({
+  name: '',
+  model: dev.table?.model ?? '',
+  kind: 'ble',
+  target: '',
+})
+watch(
+  () => dev.table?.model,
+  (m) => {
+    if (m && !presetDraft.model) presetDraft.model = m
+  },
+)
+
+onMounted(async () => {
+  const list = await dev.getDevicePresets()
+  if (list) presets.value = list
+})
+
+function persistPresets() {
+  void dev.setDevicePresets(presets.value)
+}
+
+const presetValid = computed(
+  () =>
+    presetDraft.name.trim().length > 0 &&
+    presetDraft.model.trim().length > 0 &&
+    (presetDraft.kind === 'sim' || presetDraft.target.trim().length > 0),
+)
+
+function addPreset() {
+  if (!presetValid.value) return
+  presets.value.push({
+    id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    name: presetDraft.name.trim(),
+    model: presetDraft.model.trim(),
+    kind: presetDraft.kind,
+    target: presetDraft.kind === 'sim' ? '' : presetDraft.target.trim(),
+  })
+  presetDraft.name = ''
+  presetDraft.target = ''
+  persistPresets()
+}
+
+function removePreset(id: string) {
+  presets.value = presets.value.filter((p) => p.id !== id)
+  persistPresets()
+}
+
+function launchPreset(p: DevicePreset) {
+  void dev.relaunchDevice({
+    model: p.model,
+    kind: p.kind,
+    target: p.kind === 'sim' ? undefined : p.target,
+  })
+}
+
 // --- live performance panel (AC-23 / R15) -------------------------------------------------
 const fps = ref(0)
 let raf = 0
@@ -101,6 +160,51 @@ const writeOk = computed(() => !!dev.lastWrite && dev.lastWrite.ms <= writeBudge
     </header>
 
     <div class="cols">
+      <section class="panel wide">
+        <header class="ph"><h3>设备快捷启动</h3><span class="mini">按设备保存型号与链路，点击即启动</span></header>
+        <div class="body">
+          <p class="hint">
+            型号决定参数表（pdef / 门禁 / 遥测表），只能在启动时切换：点「启动」会重启本地后端并刷新页面，
+            当前链路会断开约 3–10 秒。启动项保存在配置目录的 <code>devices.json</code>，换端口/换浏览器都不会丢。
+          </p>
+          <div class="row">
+            <input v-model="presetDraft.name" class="inp" placeholder="名称，如 小车-BT24" />
+            <input v-model="presetDraft.model" class="inp sm" placeholder="型号" list="model-options" />
+            <datalist id="model-options">
+              <option value="BT24" />
+              <option value="HC-05" />
+              <option value="JDY-31" />
+              <option value="HC-04" />
+            </datalist>
+            <select v-model="presetDraft.kind" class="inp sm" aria-label="链路类型">
+              <option value="ble">BLE</option>
+              <option value="com">串口</option>
+              <option value="sim">模拟</option>
+            </select>
+            <input
+              v-if="presetDraft.kind !== 'sim'"
+              v-model="presetDraft.target"
+              class="inp"
+              :placeholder="presetDraft.kind === 'ble' ? 'BT24 或 48:87:2D:C0:BE:E0' : 'COM5'"
+            />
+            <button class="btn" :disabled="!presetValid" @click="addPreset">添加</button>
+          </div>
+          <ul v-if="presets.length" class="ports">
+            <li v-for="p in presets" :key="p.id">
+              <span class="pname">
+                <b>{{ p.name }}</b>
+                <span class="mini">{{ p.model }} · {{ p.kind === 'sim' ? '模拟固件' : p.target }}</span>
+              </span>
+              <button class="btn" :disabled="dev.relaunching" @click="launchPreset(p)">
+                {{ dev.relaunching ? '重启中…' : '启动' }}
+              </button>
+              <button class="btn" :disabled="dev.relaunching" @click="removePreset(p.id)">删除</button>
+            </li>
+          </ul>
+          <p v-else class="hint">还没有启动项。添加后换设备不用再改命令行参数。</p>
+        </div>
+      </section>
+
       <section class="panel">
         <header class="ph"><h3>链路</h3><span class="mini">{{ dev.connected ? '已连接' : '未连接' }}</span></header>
         <div class="body">
@@ -292,6 +396,7 @@ const writeOk = computed(() => !!dev.lastWrite && dev.lastWrite.ms <= writeBudge
 .ports li { display: flex; gap: 10px; align-items: center; padding: 7px 10px; font-size: 12px; border-bottom: 1px solid var(--bd); }
 .ports li:last-child { border-bottom: 0; }
 .pname { color: var(--tx3); flex: 1; }
+.pname .mini { margin-left: 8px; }
 .mini-btn { padding: 3px 9px; border-radius: 6px; border: 1px solid var(--bd2); background: var(--panel); color: var(--tx2); font-size: 11px; cursor: pointer; }
 .ratebox { display: flex; gap: 6px; align-items: baseline; padding: 9px 11px; border-radius: 8px; background: var(--panel2); border: 1px solid var(--bd); font-size: 12px; color: var(--tx3); }
 .ratebox strong { color: var(--tx); font-size: 14px; }

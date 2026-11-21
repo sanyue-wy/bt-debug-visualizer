@@ -16,6 +16,7 @@
 
 use crate::configmap;
 use crate::host::{self, HostHandle};
+use crate::paths;
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::pipeline::{self, Pipeline, PipelineCmd, ServerEvent};
 use crate::security;
@@ -33,7 +34,9 @@ use device::DeviceState;
 use errors::{ErrorDef, INJECTION_REJECTED, TOKEN_INVALID, lookup};
 use futures_util::{SinkExt, StreamExt};
 use pdef::ModelTable;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::io::Write;
 use std::collections::BTreeMap;
 use session::Client;
 use std::collections::HashMap;
@@ -55,6 +58,18 @@ pub enum LinkSpec {
     /// Transparent BLE module (DX-BT24 etc.) reached over GATT.
     Ble(transport::BleConfig),
     Mock(PathBuf),
+}
+
+impl LinkSpec {
+    /// Stable identity used to tell whether the user has since selected another link.
+    pub fn name(&self) -> String {
+        match self {
+            LinkSpec::Sim => "sim".to_string(),
+            LinkSpec::Spp(port) => format!("spp:{port}"),
+            LinkSpec::Ble(cfg) => cfg.describe(),
+            LinkSpec::Mock(path) => format!("mock:{}", path.display()),
+        }
+    }
 }
 
 pub struct AppState {
@@ -89,6 +104,8 @@ pub struct AppState {
     pub sim: host::SimOptions,
     /// Sealed reason / telemetry display tables (`config/reason`, `config/telemetry`).
     pub maps: Arc<configmap::Maps>,
+    /// Business types this backend was started with (`--business`), reused by a relaunch.
+    pub business: Vec<String>,
 }
 
 impl AppState {
@@ -114,6 +131,7 @@ impl AppState {
         let client = Arc::new(Client::new(perf.read().unwrap().retry_policy(), false));
         let device = Arc::new(Mutex::new(DeviceRuntime::new()));
         let maps = Arc::new(configmap::Maps::load(&config_dir, &table.model));
+        let business_for_relaunch = business.clone();
         let host = host::spawn(
             client.clone(),
             device.clone(),
@@ -149,6 +167,7 @@ impl AppState {
             debug,
             sim,
             maps,
+            business: business_for_relaunch,
         });
         (state, pipeline_rx)
     }
@@ -1010,6 +1029,46 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
             app.disconnect_link();
             reply.ok("link.disconnect", json!({ "status": "disconnected" }));
         }
+        "device.presets.get" => match load_device_presets(&app.config_dir) {
+            Ok(list) => reply.ok("device.presets.get", json!(list)),
+            Err(e) => reply.err("device.presets.get", errors::STORE_PRIMARY_CORRUPT, e),
+        },
+        "device.presets.set" => {
+            let list = match msg.get("presets").cloned() {
+                Some(v) => v,
+                None => {
+                    reply.bad("device.presets.set", "缺少 presets");
+                    return;
+                }
+            };
+            match serde_json::from_value::<Vec<DevicePreset>>(list) {
+                Ok(presets) => match save_device_presets(&app.config_dir, &presets) {
+                    Ok(()) => reply.ok("device.presets.set", json!({ "saved": presets.len() })),
+                    Err(e) => reply.err("device.presets.set", errors::ILLEGAL_VALUE, e),
+                },
+                Err(e) => reply.bad("device.presets.set", &format!("字段不合法: {e}")),
+            }
+        }
+        "device.relaunch" => {
+            // Settings → 设备快捷启动: start a fresh backend for another model/link.
+            // The old process answers first, then exits; the child waits for this PID and
+            // binds the preselected port. The page polls the returned URL and redirects.
+            let model = msg.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let target = msg.get("target").and_then(|v| v.as_str()).map(str::to_string);
+            match relaunch_backend(app, &model, &kind, target.as_deref()) {
+                Ok((url, pid)) => {
+                    reply.ok("device.relaunch", json!({ "url": url, "pid": pid }));
+                    let tx = app.shutdown_tx.clone();
+                    tokio::spawn(async move {
+                        // Give the reply a moment to leave the socket before the server stops.
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let _ = tx.send(()).await;
+                    });
+                }
+                Err((code, message)) => reply.err("device.relaunch", code, message),
+            }
+        }
         other => send_injection_error(out, &format!("未知消息类型: {other}")),
     }
 }
@@ -1140,6 +1199,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relaunch_rejects_path_like_model_names() {
+        assert!(safe_name("BT24"));
+        assert!(safe_name("HC-05"));
+        assert!(safe_name("JDY-31"));
+        assert!(!safe_name(""));
+        assert!(!safe_name("."));
+        assert!(!safe_name(".."));
+        assert!(!safe_name("../BT24"));
+        assert!(!safe_name("BT 24"));
+        assert!(!safe_name("BT/24"));
+    }
+
+    #[test]
+    fn preset_validation_covers_kinds_and_targets() {
+        let preset = |kind: &str, target: &str| DevicePreset {
+            id: "1".into(),
+            name: "小车".into(),
+            model: "BT24".into(),
+            kind: kind.into(),
+            target: target.into(),
+        };
+        assert!(validate_presets(&[preset("sim", "")]).is_ok());
+        assert!(validate_presets(&[preset("ble", "48:87:2D:C0:BE:E0")]).is_ok());
+        assert!(validate_presets(&[preset("com", "COM5")]).is_ok());
+        assert!(validate_presets(&[preset("ble", "")]).is_err());
+        assert!(validate_presets(&[preset("usb", "x")]).is_err());
+        let mut bad_model = preset("sim", "");
+        bad_model.model = "../BT24".into();
+        assert!(validate_presets(&[bad_model]).is_err());
+    }
+
+    #[test]
     fn hex_decoder_rejects_bad_input() {
         assert_eq!(decode_hex("0a0b").unwrap(), vec![0x0a, 0x0b]);
         assert!(decode_hex("abc").is_err());
@@ -1226,4 +1317,237 @@ pub fn spawn_watchdog(app: Arc<AppState>) {
             }
         }
     });
+}
+
+/// One Settings → 设备快捷启动 entry, persisted in `<config>/devices.json`.
+///
+/// Presets cannot live in browser localStorage: every relaunch uses a new loopback port and
+/// localStorage is scoped by origin (port included), so the list would vanish each time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePreset {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub kind: String,
+    pub target: String,
+}
+
+fn presets_path(config_dir: &std::path::Path) -> PathBuf {
+    config_dir.join("devices.json")
+}
+
+fn validate_presets(list: &[DevicePreset]) -> Result<(), String> {
+    if list.len() > 50 {
+        return Err("启动项最多 50 条".to_string());
+    }
+    for p in list {
+        if p.id.is_empty() || p.id.len() > 64 || p.id.chars().any(|c| c.is_control()) {
+            return Err(format!("启动项 id 不合法: {:?}", p.id));
+        }
+        if p.name.trim().is_empty() || p.name.len() > 64 || p.name.chars().any(|c| c.is_control()) {
+            return Err(format!("启动项名称不合法: {:?}", p.name));
+        }
+        if !safe_name(&p.model) {
+            return Err(format!("启动项型号不合法: {:?}", p.model));
+        }
+        match p.kind.as_str() {
+            "sim" => {}
+            "com" | "ble" => {
+                let max = if p.kind == "ble" { 128 } else { 64 };
+                if p.target.trim().is_empty()
+                    || p.target.len() > max
+                    || p.target.chars().any(|c| c.is_control())
+                {
+                    return Err(format!("启动项目标不合法: {:?}", p.target));
+                }
+            }
+            other => return Err(format!("未知链路类型: {other}")),
+        }
+    }
+    Ok(())
+}
+
+fn load_device_presets(config_dir: &std::path::Path) -> Result<Vec<DevicePreset>, String> {
+    let path = presets_path(config_dir);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
+    };
+    serde_json::from_str(&text).map_err(|e| format!("解析 {} 失败: {e}", path.display()))
+}
+
+fn save_device_presets(
+    config_dir: &std::path::Path,
+    list: &[DevicePreset],
+) -> Result<(), String> {
+    validate_presets(list)?;
+    let path = presets_path(config_dir);
+    let body = serde_json::to_vec_pretty(list).map_err(|e| format!("序列化启动项失败: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(config_dir)
+        .map_err(|e| format!("创建临时文件失败: {e}"))?;
+    tmp.write_all(&body)
+        .map_err(|e| format!("写入临时文件失败: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("同步临时文件失败: {e}"))?;
+    tmp.persist(&path)
+        .map_err(|e| format!("保存 {} 失败: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Retry the initial BLE connect in the background.
+///
+/// A relaunch disconnects the old GATT link; the module (or the Windows BLE stack) can then
+/// stop advertising for tens of seconds. Blocking startup on that is worse than starting the
+/// UI immediately, so keep trying until any link is up or the user picks another one.
+pub fn spawn_startup_retry(app: Arc<AppState>, spec: LinkSpec, attempts: u32, interval: Duration) {
+    tokio::spawn(async move {
+        let want = spec.name();
+        for _ in 0..attempts {
+            tokio::time::sleep(interval).await;
+            if app.client.is_link_up() {
+                return;
+            }
+            let still_selected = app
+                .link
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.name())
+                .as_deref()
+                == Some(want.as_str());
+            if !still_selected {
+                return;
+            }
+            if app.connect_link(spec.clone()).await.is_ok() {
+                return;
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- device relaunch
+
+/// Model / business names become directory names, so keep them boring.
+fn safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s != "."
+        && s != ".."
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Pick a loopback port for the replacement daemon. The tiny drop-then-bind race is
+/// acceptable: if another process steals it the child fails to bind and the UI times out.
+fn free_port() -> std::io::Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
+}
+
+/// Start a fresh `bt-debugd serve` for another model/link (Settings → 设备快捷启动).
+///
+/// The child receives a fresh one-time token through the environment (not argv) and is told
+/// to wait for this PID, so it never races the single-instance mutex or the BLE link release.
+fn relaunch_backend(
+    app: &AppState,
+    model: &str,
+    kind: &str,
+    target: Option<&str>,
+) -> Result<(String, u32), (u16, String)> {
+    if !safe_name(model) {
+        return Err((errors::PARAM_TABLE_INVALID, format!("型号不合法: {model}")));
+    }
+    if !app.config_dir.join("pdef").join(model).is_dir() {
+        return Err((
+            errors::PARAM_TABLE_INVALID,
+            format!("配置目录中没有型号 {model} 的参数表（pdef/{model}）"),
+        ));
+    }
+    let link_arg: (&str, Option<String>) = match kind {
+        "sim" => ("--sim", None),
+        "com" => {
+            let t = target
+                .filter(|t| !t.is_empty() && t.len() <= 64 && t.chars().all(|c| !c.is_control()))
+                .ok_or((errors::PARAM_TABLE_INVALID, "COM 链路需要端口".to_string()))?;
+            ("--com", Some(t.to_string()))
+        }
+        "ble" => {
+            let t = target
+                .filter(|t| !t.is_empty() && t.len() <= 128 && t.chars().all(|c| !c.is_control()))
+                .ok_or((errors::PARAM_TABLE_INVALID, "BLE 链路需要设备名或 MAC".to_string()))?;
+            ("--ble", Some(t.to_string()))
+        }
+        other => {
+            return Err((errors::PARAM_TABLE_INVALID, format!("未知链路类型: {other}")));
+        }
+    };
+
+    let port = free_port().map_err(|e| (errors::BIND_FAILED, format!("选择端口失败: {e}")))?;
+    let token = security::generate_token()
+        .map_err(|e| (errors::BIND_FAILED, format!("生成 token 失败: {e}")))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| (errors::BIND_FAILED, format!("定位 bt-debugd 可执行文件失败: {e}")))?;
+    let logs = paths::app_dir().join("logs");
+    std::fs::create_dir_all(&logs)
+        .map_err(|e| (errors::BIND_FAILED, format!("创建日志目录失败: {e}")))?;
+    let open_log = |name: &str| -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().create(true).append(true).open(logs.join(name))
+    };
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("serve")
+        .arg("--model")
+        .arg(model)
+        .arg("--config-dir")
+        .arg(&app.config_dir)
+        .arg("--dist")
+        .arg(&app.dist_dir)
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--wait-pid")
+        .arg(std::process::id().to_string())
+        .arg("--no-open");
+    cmd.arg(link_arg.0);
+    if let Some(value) = link_arg.1 {
+        cmd.arg(value);
+    }
+    for b in &app.business {
+        if !b.is_empty() {
+            cmd.arg("--business").arg(b);
+        }
+    }
+    cmd.env("BTDV_RELAUNCH_TOKEN", &token);
+    // Never reuse daemon.out.log / daemon.err.log: the launcher's `cmd > file` holds those
+    // without share-write, so a second opener gets ERROR_SHARING_VIOLATION (os error 32).
+    let out = open_log("daemon.relaunch.out.log")
+        .map_err(|e| (errors::BIND_FAILED, format!("打开 daemon.relaunch.out.log 失败: {e}")))?;
+    let err = open_log("daemon.relaunch.err.log")
+        .map_err(|e| (errors::BIND_FAILED, format!("打开 daemon.relaunch.err.log 失败: {e}")))?;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out))
+        .stderr(std::process::Stdio::from(err));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| (errors::BIND_FAILED, format!("启动新后端失败: {e}")))?;
+    tracing::info!(
+        target: "audit",
+        model,
+        kind,
+        target = target.unwrap_or(""),
+        pid = child.id(),
+        port,
+        "relaunching backend for another device"
+    );
+    Ok((format!("http://127.0.0.1:{port}/?token={token}"), child.id()))
 }

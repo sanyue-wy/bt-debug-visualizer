@@ -194,10 +194,20 @@ scripts/check.sh      构建机自检（build/test/pnpm build；firmware 缺失�
 
 ```powershell
 .\app.ps1 start -Com COM5 -Model HC-05 -Business car   # 连真实 SPP 串口
+.\app.ps1 start -Ble 48:87:2D:C0:BE:E0                 # 连 BLE 模组（默认型号 BT24）
 .\app.ps1 start -Real                                  # 不自动连链路，进 UI 后手动连接
 .\app.ps1 start -NoBuild -NoBrowser -Port 8791         # 跳过编译 / 不开浏览器 / 固定端口
 .\app.ps1 start -ConfigDir D:\btcfg                    # 指定配置目录
 ```
+
+### 设备快捷启动（设置页）
+
+打开「设置 → 设备快捷启动」，把常用设备存成启动项（名称 + 型号 + 链路 + 目标）。点「启动」会按所选型号
+**重启本地后端**并自动跳到新地址：型号决定参数表（pdef / 门禁 / 遥测表），只能在启动时切换，所以这里是
+一次进程内重启而不是热切换；当前链路会断开约 3–10 秒（BLE 还要等旧 GATT 连接释放）。
+
+启动项保存在配置目录的 `devices.json`（不是浏览器 localStorage）：每次重启端口都会变，而 localStorage
+按「协议+主机+端口」隔离，存浏览器里会丢。换浏览器、换端口都仍能看到同一份列表。
 
 启动脚本做四件事：`cargo build -p bt-debugd` → `pnpm build` → 首次运行把 `config.sample/` 复制到
 `%LOCALAPPDATA%\bt-debug-visualizer\config` → 后台启动 `bt-debugd serve` 并等待 `runtime.json` 就绪后打印 URL。
