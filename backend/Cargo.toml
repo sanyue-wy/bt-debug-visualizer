@@ -42,3 +42,15 @@ tracing-appender = "0.2"
 thiserror = "1"
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
+
+# 控制 target/ 体积（cargo 1.100 的 build/<crate>/<hash>/out 布局不回收旧 hash 目录，
+# 默认配置下 debug 产物会累积到十几 GB）。
+[profile.dev]
+# 只为自己的代码生成行号表，不生成完整变量调试信息；pdb 从 ~129MB 降到 ~10MB。
+debug = "line-tables-only"
+# 不产生 incremental/ 缓存（默认可达数 GB）；代价是改代码后重编稍慢。
+incremental = false
+
+# 依赖不需要调试符号：这是体积最大的一块，去掉后 debug 目录通常稳定在几百 MB。
+[profile.dev.package."*"]
+debug = false
