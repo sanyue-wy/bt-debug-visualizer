@@ -86,7 +86,7 @@ impl LimitRange {
 pub enum MotorKind {
     /// One of the driven wheels (`0x32` `mode` 0/1/3).
     Wheel,
-    /// The lift axis (`0x32` `mode` 0/1/2/3, position in mm).
+    /// The lift axis (`0x32` `mode` 0/2 on `Example_Car`, position in mm).
     Lift,
 }
 

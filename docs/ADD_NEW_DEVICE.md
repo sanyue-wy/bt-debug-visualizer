@@ -58,6 +58,8 @@
     { "id": 4, "name": "升降", "kind": "lift", "modes": [0, 2], "unit": "mm/s",
       // 升降只接受 停/位置；position 区间**写死到固件行程上限**，别留口子：
       // 越界下发不只是本次被拒，还会在固件里置位故障标志，影响后续动作。
+      // 注意"位置"是**相对上电零点**的行程（固件 LIFT_ZERO_AT_POWERUP=1，上电即零点、
+      // 回零状态位恒为 DONE），不是机械绝对高度 —— 标 UI 时别当绝对高度用。
       "limits": { "speed_mmps": { "min": -80, "max": 80 },
                   "position_mm": { "min": 0, "max": 200 },   // = LIFT_TRAVEL_MAX_MM
                   "open_loop_pct": { "min": -30, "max": 30 } } }
@@ -96,7 +98,8 @@
     "max_overshoot_pct": 50.0,          // 超过即 ESTOP 并回滚本轮（仅 RAM）
     "speed_loop":    { "kp": "LIFT_SPD_KP", "ki": "LIFT_SPD_KI", "kd": "LIFT_SPD_KD" },
     "position_loop": { "kp": "LIFT_POS_KP", "ki": "LIFT_POS_KI", "kd": "LIFT_POS_KD" },
-    "soft_limit_mm": 150.0,             // 必须 ≤ 该轴 position_mm 上限（超了保护永不触发，加载即判非法）
+    "soft_limit_mm": 150.0,             // 必须 ≤ 该轴 position_mm 上限（超出即加载判非法）；
+                                        // 它是"发送前的门"，取值收益不高，重点是上面的零点前提
     "max_rounds": 4,
     "preconditions": { "wheels_off_ground": false, "homed": true,
                        "start_mid_travel": true, "soft_limit_guard": true }

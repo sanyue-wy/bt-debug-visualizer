@@ -272,8 +272,15 @@ function actuatorName(a: string): string {
 function confirmLines(a: string): { label: string; value: string }[] {
   if (a === 'lift') {
     return [
-      { label: '升降整定前置', value: '已回零，且位于行程中部出发' },
+      {
+        label: '升降整定前置',
+        // 上电位置即零点（固件 LIFT_ZERO_AT_POWERUP=1），且设备回零状态位在该配置下恒为
+        // DONE —— 所以这一条只能由操作员担保：必须在上电后真正跑过一次回零（起跑或自检层），
+        // 否则"行程中部"是相对上电位置而言的，整定的绝对高度没有意义。
+        value: '上电后已真正回零（非仅开机），且位于行程中部出发',
+      },
       { label: '空间检查', value: '上下无障碍物（软限位保护生效）' },
+      { label: '坐标语义', value: '升降位置是相对上电零点的行程，不是机械绝对高度' },
     ]
   }
   return [{ label: '底盘整定前置', value: '车轮离地（整车悬空）' }]
