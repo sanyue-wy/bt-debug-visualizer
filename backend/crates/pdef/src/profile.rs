@@ -16,7 +16,9 @@
 //! * everything here is a **limit**, never a grant: the effective range for `0x32..0x34` is the
 //!   intersection of this profile and the existing `gate` rules, taking the stricter side.
 //!
-//! Files are sealed by `bt-debugd seal` (`_header` = `BTDG` + `payload_len` + CRC32, R14) and
+//! Files are sealed by `bt-debugd seal` (`_header` = `BTDV` + `payload_len` + CRC32, R14 — the
+//! same `store::MAGIC` envelope as `pdef/`, `reason/` and `telemetry/`, so `profiles/` is opened
+//! by the existing sealer) and
 //! loaded through [`ActiveProfile::load_checked`]. A missing, tampered or invalid profile
 //! falls back to [`ActiveProfile::generic_v1_2`] — a v1.2-shaped profile with `caps = 0`, which
 //! offers no motion at all rather than guessing.
@@ -901,7 +903,7 @@ mod tests {
 
     #[test]
     fn sealed_dual_slot_shape_is_accepted() {
-        let wrapped = format!(r#"{{"_header":{{"magic":"BTDG"}},"payload":{EXAMPLE_CAR_PAYLOAD}}}"#);
+        let wrapped = format!(r#"{{"_header":{{"magic":"BTDV"}},"payload":{EXAMPLE_CAR_PAYLOAD}}}"#);
         let p = ActiveProfile::from_json_str(&wrapped).unwrap();
         assert_eq!(p.device_model, "example_car_warman39");
     }
