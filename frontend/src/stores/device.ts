@@ -1,22 +1,43 @@
 import { computed, reactive, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { close, connect, isOpen, onEvent, request } from '../api/ws'
+import {
+  CAP_CHASSIS_DIFF,
+  CAP_CHASSIS_MECANUM,
+  CAP_ESTOP,
+  CAP_MOTOR_CTRL,
+  CAP_SERVO_CTRL,
+  CMD_CHASSIS_MOVE,
+  CMD_ESTOP,
+  CMD_MOTOR_CTRL,
+  CMD_SERVO_CTRL,
+} from '../types/protocol'
 import type {
+  ActionView,
+  AutotuneCommitResult,
+  AutotuneStartReq,
+  AutotuneStatusView,
   BatchOutcome,
   BleDeviceInfo,
+  ChassisMoveReq,
   DevicePreset,
   DiffReport,
+  LatencyView,
   ModelTable,
+  MotorCtrlReq,
   ParamMeta,
   ParamSetInfo,
   Performance,
   PortInfo,
+  ProfileView,
   ReadOutcome,
   ReasonEntry,
   ServerEvent,
+  ServoCtrlReq,
   ServoOutcome,
   Status,
   TelemetryChannelMeta,
+  TelemetryMetaChannel,
   WriteOutcome,
 } from '../types/protocol'
 
@@ -98,6 +119,42 @@ export const useDevice = defineStore('device', () => {
   const theme = ref(localStorage.getItem('btdv-theme') ?? 'light')
   const accent = ref(localStorage.getItem('btdv-accent') ?? 'cyan')
 
+  /* ── v1.3 platform state ─────────────────────────────────────────────────────────────── */
+  /** HELLO-negotiated capability bitmap; the ONLY gate for `0x31..0x34` (contract rule 1). */
+  const caps = ref(0)
+  const deviceModel = ref('')
+  /** `true` on v1.2 / malformed HELLO tail: render v1.2 mode, estop visible but disabled. */
+  const capsFallback = ref(false)
+  const capsWarning = ref<string | null>(null)
+  const profile = ref<ProfileView | null>(null)
+  const linkType = ref<'serial' | 'ble' | 'mock' | null>(null)
+  const linkName = ref('')
+  /** v1.3 `telemetry_meta` channels (Profile wins over the sealed `<model>.json` table). */
+  const telemetryMetaV13 = ref<TelemetryMetaChannel[]>([])
+  const lastAction = ref<ActionView | null>(null)
+  const latency = ref<LatencyView & { cmd: number }>({
+    cmd: 0,
+    pingRttMs: null,
+    sentToAckMs: null,
+    ackToMotionMs: null,
+    sentToMotionMs: null,
+  })
+  const estop = ref<{ source: 'host' | 'device'; reason: number; reasonLabel: string; atMs: number } | null>(null)
+
+  /** Channel → (setpoint, measured, error) ids, from `telemetry_meta` / Profile field kinds. */
+  const errorPairMap = computed(() => {
+    const map = new Map<number, { target: string; measured: string; out: string }>()
+    const add = (ch: number, series: { id: string; kind: string | null }[]) => {
+      if (map.has(ch)) return
+      const sp = series.find((s) => s.kind === 'setpoint')
+      const me = series.find((s) => s.kind === 'measured')
+      if (sp && me) map.set(ch, { target: sp.id, measured: me.id, out: `${me.id}.err` })
+    }
+    for (const c of telemetryMetaV13.value) add(c.ch, c.series.map((s) => ({ id: s.id, kind: s.kind ?? null })))
+    for (const c of profile.value?.telemetryChannels ?? []) add(c.ch, c.fields.map((f) => ({ id: f.key, kind: f.kind })))
+    return map
+  })
+
   const connected = computed(() => status.value?.link ?? false)
   const state = computed(() => status.value?.state ?? 'disconnected')
   const stateLabel = computed(() => status.value?.stateLabel ?? '未连接')
@@ -108,6 +165,20 @@ export const useDevice = defineStore('device', () => {
   const illegal = computed(() => new Set(status.value?.illegal ?? []))
   const uid = computed(() => status.value?.hello?.uid ?? '')
   const reportHz = computed(() => status.value?.reportHz ?? 0)
+
+  /** v1.3 action layer available (caps negotiated, not a v1.2 fallback). */
+  const v13Ready = computed(() => !capsFallback.value && caps.value > 0)
+  function capsHas(bit: number): boolean {
+    return (caps.value & bit) !== 0
+  }
+  /** Capability gate for a wire command byte; `caps = 0` ⇒ always false (rule 1). */
+  function capsAllow(cmd: number): boolean {
+    if (cmd === CMD_CHASSIS_MOVE) return capsHas(CAP_CHASSIS_DIFF) || capsHas(CAP_CHASSIS_MECANUM)
+    if (cmd === CMD_ESTOP) return capsHas(CAP_ESTOP)
+    if (cmd === CMD_MOTOR_CTRL) return capsHas(CAP_MOTOR_CTRL)
+    if (cmd === CMD_SERVO_CTRL) return capsHas(CAP_SERVO_CTRL)
+    return false
+  }
 
   function applyTheme() {
     document.documentElement.dataset.theme = theme.value
@@ -204,6 +275,20 @@ export const useDevice = defineStore('device', () => {
         // Sealed display tables (R14): channel names/units and reason-code labels.
         if (ev.telemetry) telemetryMeta.value = ev.telemetry
         if (ev.reasons) reasons.value = ev.reasons
+        // v1.3 HELLO tail; a missing `caps` means v1.2 or a malformed tail ⇒ fallback mode.
+        caps.value = ev.caps ?? 0
+        deviceModel.value = ev.deviceModel ?? ''
+        capsFallback.value = ev.capsFallback ?? ev.caps == null
+        capsWarning.value = ev.capsWarning ?? null
+        if (ev.profile !== undefined) profile.value = ev.profile
+        if (capsFallback.value) {
+          pushEvent({
+            t: Date.now(),
+            type: 'notice',
+            text: '固件为 v1.2 或 HELLO 尾部异常：按兼容模式渲染，急停按钮置灰',
+            code: null,
+          })
+        }
         break
       case 'state_reason':
         // Reason codes are display data, not error codes (appendix A v1.2 §5.2.1).
@@ -220,7 +305,15 @@ export const useDevice = defineStore('device', () => {
       case 'link':
         pushEvent({ t: Date.now(), type: 'link', text: ev.connected ? `链路已连接：${ev.name}` : '链路已断开' })
         if (!ev.connected) stateReason.value = null
+        // v1.3 transport identity — display verbatim, never guess.
+        if (ev.linkType !== undefined) linkType.value = ev.linkType
+        if (ev.linkName !== undefined) linkName.value = ev.linkName
+        if (!ev.connected) {
+          linkType.value = null
+          linkName.value = ''
+        }
         void refresh()
+        if (ev.connected) void loadProfile()
         break
       case 'device_state':
         pushEvent({ t: Date.now(), type: 'state', text: `设备状态：${ev.label}` })
@@ -253,6 +346,19 @@ export const useDevice = defineStore('device', () => {
         // Keep ≥ 5 s of ticks for the Hz readout, but trim in blocks (see appendSample).
         if (telemetryTicks.value.length > 1200) telemetryTicks.value.splice(0, 600)
         for (const s of ev.samples) appendSample(s.id, s.value, s.illegal, ev.tickMs)
+        // Frontend-computed PID error = setpoint − measured (never on the wire).
+        if (ev.ch != null) {
+          const pair = errorPairMap.value.get(ev.ch)
+          if (pair) {
+            let tgt: number | undefined
+            let meas: number | undefined
+            for (const s of ev.samples) {
+              if (s.id === pair.target) tgt = s.value
+              if (s.id === pair.measured) meas = s.value
+            }
+            if (tgt != null && meas != null) appendSample(pair.out, tgt - meas, false, ev.tickMs)
+          }
+        }
         if (status.value) {
           // Only real parameter ids belong in the parameter value map; telemetry channels
           // (`ch01.f0`, `ch0xNN.fK`, `ch01.err`) live in `series`/`channels` only.
@@ -305,6 +411,42 @@ export const useDevice = defineStore('device', () => {
         break
       case 'reset':
         pushEvent({ t: Date.now(), type: 'reset', text: '字节解析器已重置' })
+        break
+      case 'action': {
+        // Any `0x31..0x34` final result, including a device-side estop the UI did not send.
+        const a = ev as ActionView & { type: 'action' }
+        lastAction.value = a
+        const label = `0x${a.cmd.toString(16).padStart(2, '0')}`
+        if (a.unconfirmed) {
+          // Non-idempotent timeout: report "may have executed", never "failed".
+          pushEvent({ t: Date.now(), type: 'action', text: `${label} 未确认，可能已执行`, code: a.result })
+        } else if (a.ok) {
+          pushEvent({ t: Date.now(), type: 'action', text: `${label} 已完成`, code: 0 })
+        } else {
+          pushEvent({ t: Date.now(), type: 'action', text: `${label} 被拒绝`, code: a.result })
+        }
+        break
+      }
+      case 'latency':
+        latency.value = {
+          cmd: ev.cmd,
+          pingRttMs: ev.pingRttMs,
+          sentToAckMs: ev.sentToAckMs,
+          ackToMotionMs: ev.ackToMotionMs,
+          sentToMotionMs: ev.sentToMotionMs,
+        }
+        break
+      case 'estop':
+        // Device-side estop rises from CMD_STATE reasons; the UI must show a red bar.
+        estop.value = { source: ev.source, reason: ev.reason, reasonLabel: ev.reasonLabel, atMs: Date.now() }
+        pushEvent({ t: Date.now(), type: 'notice', text: `急停（${ev.source === 'host' ? '上位机' : '设备'}）：${ev.reasonLabel}`, code: ev.reason })
+        toast('err', `急停：${ev.reasonLabel}`, ev.source === 'device' ? '设备本地触发' : '上位机触发')
+        break
+      case 'profile':
+        profile.value = ev
+        break
+      case 'telemetry_meta':
+        telemetryMetaV13.value = ev.channels
         break
       default:
         break
@@ -660,6 +802,167 @@ export const useDevice = defineStore('device', () => {
     confirmResolve = null
   }
 
+  /* ── v1.3 action layer ─────────────────────────────────────────────────────────────── */
+
+  /**
+   * The single send point for `0x31..0x34`. Capability-gated by `capsAllow`; a missing
+   * capability returns `2008` (or `3002` in v1.2 fallback) and the frame is never sent
+   * (WS contract §4 rule 1). Non-idempotent timeouts report "unconfirmed", never retry.
+   */
+  async function sendAction(
+    name: string,
+    cmd: number,
+    payload: Record<string, unknown>,
+    timeoutMs = 5000,
+  ): Promise<ActionView | null> {
+    if (!connected.value) {
+      toast('err', '未连接设备', '请先在「设置 → 链路」连接')
+      return null
+    }
+    if (!capsAllow(cmd)) {
+      const code = capsFallback.value ? 3002 : 2008
+      pushEvent({
+        t: Date.now(),
+        type: 'notice',
+        text: `能力位不支持 0x${cmd.toString(16)}，已拒绝下发`,
+        code,
+        action: '检查固件能力位与 HELLO 协商',
+      })
+      toast('info', '当前固件不支持该动作', `未协商到对应能力位（${code}），已拒绝`)
+      return null
+    }
+    const r = await request<ActionView>(name, payload, timeoutMs)
+    if (!r.ok) {
+      toast('err', `${name} 下发失败`, errText(r.error))
+      return null
+    }
+    lastAction.value = r.data
+    return r.data
+  }
+
+  /** Idempotent emergency stop (`0x31`): highest priority, up to 5 resends; never "fails". */
+  async function estopSend(): Promise<ActionView | null> {
+    const a = await sendAction('estop', CMD_ESTOP, {}, 3000)
+    if (a?.unconfirmed) toast('err', '急停未确认，可能已执行', '设备无应答，请人工确认现场')
+    else if (a) toast('ok', '急停已下发')
+    return a
+  }
+
+  function motorCtrl(req: MotorCtrlReq) {
+    return sendAction('motor.ctrl', CMD_MOTOR_CTRL, { ...req }, Math.max(3000, (req.timeoutMs || 0) + 2000))
+  }
+  function servoCtrl(req: ServoCtrlReq) {
+    return sendAction('servo.ctrl', CMD_SERVO_CTRL, { ...req }, 3000)
+  }
+  function chassisMove(req: ChassisMoveReq) {
+    return sendAction('chassis.move', CMD_CHASSIS_MOVE, { ...req }, Math.max(3000, (req.timeoutMs || 0) + 2000))
+  }
+
+  async function loadProfile(): Promise<ProfileView | null> {
+    const r = await request<ProfileView>('profile.get')
+    if (!r.ok) return null
+    profile.value = r.data
+    return r.data
+  }
+
+  async function subscribeTelemetry(channels: number[], reportHz?: number) {
+    const payload: Record<string, unknown> = { channels }
+    if (reportHz != null) payload.reportHz = reportHz
+    const r = await request<{ channels: number[]; reportHz: number; epoch: number }>('telemetry.subscribe', payload)
+    if (!r.ok) {
+      toast('err', '遥测订阅失败', errText(r.error))
+      return null
+    }
+    await refresh()
+    return r.data
+  }
+
+  /** AutoTuner progress (1 Hz poll of `autotune.status`). */
+  const autotune = reactive<{
+    runId: string | null
+    phase: string
+    round: number
+    maxRounds: number
+    fitted: { kp: number; ki: number; kd: number } | null
+    lastOvershootPct: number | null
+    polling: boolean
+  }>({ runId: null, phase: 'idle', round: 0, maxRounds: 0, fitted: null, lastOvershootPct: null, polling: false })
+  let autotuneTimer: ReturnType<typeof setInterval> | null = null
+
+  function stopAutotunePolling() {
+    if (autotuneTimer != null) {
+      clearInterval(autotuneTimer)
+      autotuneTimer = null
+    }
+    autotune.polling = false
+  }
+  function startAutotunePolling() {
+    if (autotuneTimer != null) return
+    autotune.polling = true
+    const tick = async () => {
+      const runId = autotune.runId
+      if (!runId) return
+      const r = await request<AutotuneStatusView>('autotune.status', { runId })
+      if (!r.ok) {
+        stopAutotunePolling()
+        return
+      }
+      autotune.phase = r.data.phase
+      autotune.round = r.data.round
+      autotune.maxRounds = r.data.maxRounds
+      autotune.fitted = r.data.fitted ?? null
+      autotune.lastOvershootPct = r.data.lastOvershootPct ?? null
+      if (['done', 'failed', 'cancelled', 'idle', 'error'].includes(r.data.phase)) stopAutotunePolling()
+    }
+    autotuneTimer = setInterval(() => void tick(), 1000)
+    void tick()
+  }
+
+  async function autotuneStart(req: AutotuneStartReq): Promise<string | null> {
+    const r = await request<{ runId: string }>('autotune.start', { ...req })
+    if (!r.ok) {
+      toast('err', '启动整定失败', errText(r.error))
+      return null
+    }
+    autotune.runId = r.data.runId
+    autotune.phase = 'starting'
+    autotune.round = 0
+    autotune.maxRounds = profile.value?.autotune?.maxRounds ?? 0
+    autotune.fitted = null
+    autotune.lastOvershootPct = null
+    startAutotunePolling()
+    toast('ok', '自整定已启动', `runId ${r.data.runId}`)
+    return r.data.runId
+  }
+  async function autotuneCancel() {
+    const runId = autotune.runId
+    if (!runId) return
+    const r = await request<{ runId: string; stopped: boolean }>('autotune.cancel', { runId })
+    if (!r.ok) {
+      toast('err', '取消整定失败', errText(r.error))
+      return
+    }
+    stopAutotunePolling()
+    autotune.phase = 'cancelled'
+    toast('info', '整定已取消', '本轮参数已回滚（仅 RAM）')
+  }
+  async function autotuneCommit(saveToFlash: boolean): Promise<AutotuneCommitResult | null> {
+    const runId = autotune.runId
+    if (!runId) return null
+    const r = await request<AutotuneCommitResult>('autotune.commit', { runId, saveToFlash }, 20_000)
+    if (!r.ok) {
+      toast('err', '应用整定结果失败', errText(r.error))
+      return null
+    }
+    toast('ok', saveToFlash ? '整定结果已应用并保存到 Flash' : '整定结果已写入 RAM', `共 ${r.data.applied.length} 组`)
+    await refresh()
+    return r.data
+  }
+
+  function dismissEstop() {
+    estop.value = null
+  }
+
   function start() {
     onEvent(handleEvent)
     const token = new URLSearchParams(location.search).get('token')
@@ -701,6 +1004,32 @@ export const useDevice = defineStore('device', () => {
     stateReason,
     stateWithReason,
     channelLabel,
+    // ── v1.3 ──
+    caps,
+    deviceModel,
+    capsFallback,
+    capsWarning,
+    profile,
+    linkType,
+    linkName,
+    telemetryMetaV13,
+    lastAction,
+    latency,
+    estop,
+    autotune,
+    v13Ready,
+    capsHas,
+    capsAllow,
+    estopSend,
+    motorCtrl,
+    servoCtrl,
+    chassisMove,
+    loadProfile,
+    subscribeTelemetry,
+    autotuneStart,
+    autotuneCancel,
+    autotuneCommit,
+    dismissEstop,
     confirmState,
     theme,
     accent,

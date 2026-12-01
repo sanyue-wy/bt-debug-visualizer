@@ -41,7 +41,27 @@ export interface Hello {
   fwVer: number
   psetVer: number
   rate: number
+  /** v1.3 HELLO tail (`0x0103+`); absent on v1.2 or a malformed tail. */
+  caps?: number
+  deviceModel?: string
 }
+
+/* ── v1.3 capability bits (appendix A §1) ────────────────────────────────────────────────
+ * These are the ONLY source of truth for whether an `0x31..0x34` command may be sent;
+ * never infer them from the profile file or a UI checkbox (contract rule 1). */
+export const CAP_ESTOP = 0x0001
+export const CAP_MOTOR_CTRL = 0x0002
+export const CAP_SERVO_CTRL = 0x0004
+export const CAP_CHASSIS_DIFF = 0x0008
+export const CAP_CHASSIS_MECANUM = 0x0010
+export const CAP_IMU_GYRO = 0x0020
+export const CAP_LIFT_AXIS = 0x0040
+
+/** Wire command bytes for the v1.3 action class (`0x31..0x34`). */
+export const CMD_ESTOP = 0x31
+export const CMD_MOTOR_CTRL = 0x32
+export const CMD_SERVO_CTRL = 0x33
+export const CMD_CHASSIS_MOVE = 0x34
 
 export interface StoredValue {
   value: number
@@ -199,6 +219,14 @@ export interface TelemetrySeriesMeta {
   id: string
   name: string
   unit: string
+  /** v1.3 `telemetry_meta`: UI display unit (wire stays `mm`/`mm/s`; the UI converts). */
+  displayUnit?: string | null
+  /** v1.3 `telemetry_meta`: semantic role (e.g. target/measured/speed/output). */
+  kind?: string | null
+  /** v1.3 `telemetry_meta`: counter wrap modulus (counts are mod 2^24). */
+  wrapMod?: number | null
+  /** v1.3 `telemetry_meta`: decimals to render. */
+  decimals?: number | null
 }
 
 export interface TelemetryChannelMeta {
@@ -215,6 +243,236 @@ export interface TelemetrySample {
   illegal: boolean
 }
 
+/* ── v1.3 ProfileView (WS contract §2/§3; camelCase mirror of `pdef::ActiveProfile`) ────────
+ * Field names/shapes follow `backend/crates/pdef/src/profile.rs` (renamed to camelCase at the
+ * WS layer). `telemetryChannels[].fields[]` order is the on-wire `f32` order — never reorder. */
+
+export interface LimitRange {
+  min: number
+  max: number
+}
+
+export interface MotorLimits {
+  /** `mode = 1`: mm/s. */
+  speedMmps: LimitRange
+  /** `mode = 2`: mm of travel (lift only; `0..0` for wheels). */
+  positionMm: LimitRange
+  /** `mode = 3`: percent, open loop. */
+  openLoopPct: LimitRange
+}
+
+export type MotorKind = 'wheel' | 'lift'
+
+export interface MotorProfile {
+  /** `motor_id` on the wire. */
+  id: number
+  name: string
+  kind: MotorKind
+  /** Accepted `0x32` mode bytes. */
+  modes: number[]
+  unit: string
+  limits: MotorLimits
+  encoderCpr?: number | null
+  invBit?: number | null
+}
+
+export interface ServoProfile {
+  /** `servo_id` on the wire (`0` = bucket on Example_Car). */
+  id: number
+  name: string
+  unit: string
+  /** Requested angles outside this range are refused before sending. */
+  requestDeg: LimitRange
+  /** Firmware clamp; the device answers with `clampedDeg` and the UI must mirror it. */
+  softLimitDeg: LimitRange
+  /** Mechanical centre / calibration angle. */
+  homeDeg: number
+  maxDurationMs: number
+}
+
+export type ChassisKind = 'diff' | 'mecanum'
+
+export interface ChassisProfile {
+  kind: ChassisKind
+  /** Accepted `0x34` mode bytes (`0` stop always accepted). */
+  modes: number[]
+  maxDistanceMm: number
+  maxTurnDeg: number
+  maxStrafeMm: number
+  speedMmps: LimitRange
+  maxSpeedMmps: number
+}
+
+export interface ParamGroups {
+  /** Portable tuning values: safe to push to another unit of the same model. */
+  shared: string[]
+  /** Per-unit calibration (this car's offsets/limits): unchecked by default. */
+  perUnitCalib: string[]
+}
+
+export type AutotuneActuator = 'chassis' | 'lift'
+
+export interface ParamTriple {
+  kp: string
+  ki: string
+  kd: string
+}
+
+export interface AutotunePreconditions {
+  wheelsOffGround: boolean
+  homed: boolean
+  startMidTravel: boolean
+  softLimitGuard: boolean
+}
+
+export interface AutotuneProfile {
+  enabled: boolean
+  actuator: AutotuneActuator
+  motorId: number
+  stepSizes: number[]
+  stepHoldMs: number
+  settleMs: number
+  maxOvershootPct: number
+  speedLoop: ParamTriple
+  positionLoop: ParamTriple
+  softLimitMm?: number | null
+  maxRounds: number
+  preconditions: AutotunePreconditions
+}
+
+export type TelemetryFieldKind = 'value' | 'setpoint' | 'measured' | 'counter' | 'derived'
+
+/** `ProfileView.telemetryChannels[].fields[]` — `key` order is the on-wire `f32` order. */
+export interface ProfileTelemetryField {
+  key: string
+  label: string
+  unit: string
+  displayUnit?: string | null
+  kind: TelemetryFieldKind
+  wrapMod?: number | null
+  decimals?: number | null
+}
+
+export interface ProfileTelemetryChannel {
+  ch: number
+  /** Stable slug used by the UI store (`diag`, `motor`, `servo`). */
+  name: string
+  label: string
+  rateDivisor?: number | null
+  fixedHz?: number | null
+  fields: ProfileTelemetryField[]
+  notes?: string | null
+}
+
+export interface ProfileView {
+  profileVersion: number
+  deviceModel: string
+  displayName: string
+  protoVer: number
+  caps: number
+  businessTypes: string[]
+  actionTimeoutMs: number
+  telemMotionThreshold: number
+  telemetryChannels: ProfileTelemetryChannel[]
+  motors: MotorProfile[]
+  servos: ServoProfile[]
+  chassis: ChassisProfile
+  params: ParamGroups
+  autotune: AutotuneProfile
+}
+
+/* ── v1.3 telemetry_meta event (WS contract §3) ────────────────────────────────────────── */
+
+export interface TelemetrySeriesView {
+  id: string
+  name: string
+  unit: string
+  displayUnit?: string | null
+  kind?: TelemetryFieldKind | null
+  wrapMod?: number | null
+  decimals?: number | null
+}
+
+export interface TelemetryMetaChannel {
+  ch: number
+  name: string
+  series: TelemetrySeriesView[]
+}
+
+/* ── v1.3 ActionView / latency (WS contract §2/§3) ─────────────────────────────────────── */
+
+export interface LatencyView {
+  sentToAckMs: number | null
+  ackToMotionMs: number | null
+  sentToMotionMs: number | null
+  pingRttMs: number | null
+}
+
+export interface ActionView {
+  /** Raw wire command byte (`0x31..0x34`). */
+  cmd: number
+  seq?: number
+  /** Raw result code (`0 = OK`; `255` no result byte). */
+  result: number
+  ok: boolean
+  attempts: number
+  /** Non-idempotent timeout: "may have executed" — never retried automatically. */
+  unconfirmed: boolean
+  motorId?: number | null
+  servoId?: number | null
+  mode?: number | null
+  /** `servo.ctrl` only: the firmware-clamped angle the slider must adopt. */
+  clampedDeg?: number | null
+  message?: string | null
+  latency?: LatencyView
+}
+
+/* ── v1.3 request payloads (WS contract §2) ────────────────────────────────────────────── */
+
+export interface MotorCtrlReq {
+  motorId: number
+  mode: number
+  target: number
+  timeoutMs: number
+}
+export interface ServoCtrlReq {
+  servoId: number
+  angleDeg: number
+  durationMs: number
+}
+export interface ChassisMoveReq {
+  mode: number
+  value: number
+  speed: number
+  timeoutMs: number
+}
+export interface TelemetrySubscribeReq {
+  channels: number[]
+  reportHz?: number
+}
+export interface AutotuneConfirm {
+  wheelsOffGround?: boolean
+  homed?: boolean
+  startMidTravel?: boolean
+}
+export interface AutotuneStartReq {
+  actuator: AutotuneActuator
+  motorId: number
+  confirm: AutotuneConfirm
+}
+export interface AutotuneStatusView {
+  runId: string
+  phase: string
+  round: number
+  maxRounds: number
+  fitted?: { kp: number; ki: number; kd: number } | null
+  lastOvershootPct?: number | null
+}
+export interface AutotuneCommitResult {
+  applied: { kp: number; ki: number; kd: number }[]
+  saved: boolean
+}
+
 export type ServerEvent =
   | {
       type: 'hello'
@@ -227,16 +485,43 @@ export type ServerEvent =
       telemetry?: TelemetryChannelMeta[]
       /** `config/reason/<model>.json` (appendix A v1.2 §5.2.1). */
       reasons?: ReasonEntry[]
+      /** v1.3 HELLO tail: capability bitmap from the HELLO negotiation (contract rule 1). */
+      caps?: number
+      deviceModel?: string
+      /** `true` on v1.2 / malformed tail: render v1.2 mode, estop visible but disabled. */
+      capsFallback?: boolean
+      capsWarning?: string | null
+      /** Active profile data (T1); `null` when only `generic_v1_2` matched. */
+      profile?: ProfileView | null
     }
   | { type: 'pong'; t: number }
   | { type: 'frame'; dir: string; hex: string; len: number }
   | { type: 'frame_error'; code: number; message: string; action: string }
-  | { type: 'link'; connected: boolean; name: string }
+  | {
+      type: 'link'
+      connected: boolean
+      name: string
+      /** v1.3: transport type and human label — display directly, never guess. */
+      linkType?: 'serial' | 'ble' | 'mock'
+      linkName?: string
+    }
   | { type: 'device_state'; state: DeviceState; label: string }
   | { type: 'state_reason'; state: number; reason: number; label: string }
   | { type: 'notice'; code: number; message: string; action: string }
   | { type: 'reset' }
-  | { type: 'telemetry'; tickMs: number; rateHz: number; samples: TelemetrySample[] }
+  | { type: 'telemetry'; tickMs: number; rateHz: number; samples: TelemetrySample[]; ch?: number }
+  | ({ type: 'action' } & ActionView)
+  | {
+      type: 'latency'
+      cmd: number
+      pingRttMs: number | null
+      sentToAckMs: number | null
+      ackToMotionMs: number | null
+      sentToMotionMs: number | null
+    }
+  | { type: 'estop'; source: 'host' | 'device'; reason: number; reasonLabel: string }
+  | ({ type: 'profile' } & ProfileView)
+  | { type: 'telemetry_meta'; channels: TelemetryMetaChannel[] }
   | {
       type: 'transaction'
       paramId: string
