@@ -22,11 +22,12 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
 
 /// Well-known 16-bit UUIDs are advertised as `0000xxxx-0000-1000-8000-00805f9b34fb`.
 pub const fn sig_uuid(short: u16) -> Uuid {
-    Uuid::from_u128(0x0000_0000_0000_1000_8000_00805f9b34fb | ((short as u128) << 96))
+    Uuid::from_u128(0x0000_0000_0000_1000_8000_0080_5f9b_34fb | ((short as u128) << 96))
 }
 
 pub const BT24_SERVICE: u16 = 0xFFE0;
@@ -175,6 +176,8 @@ pub struct BleTransport {
     connected: bool,
     stop: Arc<AtomicBool>,
     write_tx: Option<Sender<Vec<u8>>>,
+    /// Highest-priority channel for the `0x31` estop, consumed ahead of `write_tx`.
+    estop_tx: Option<tokio_mpsc::UnboundedSender<Vec<u8>>>,
     join: Option<JoinHandle<()>>,
     on_data: Option<DataCb>,
     on_state: Option<StateCb>,
@@ -189,6 +192,7 @@ impl BleTransport {
             connected: false,
             stop: Arc::new(AtomicBool::new(false)),
             write_tx: None,
+            estop_tx: None,
             join: None,
             on_data: None,
             on_state: None,
@@ -222,8 +226,10 @@ impl BluetoothTransport for BleTransport {
         let stop = self.stop.clone();
         stop.store(false, Ordering::SeqCst);
         let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
+        let (estop_tx, estop_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
         let (open_tx, open_rx) = mpsc::channel::<Result<(), TransportError>>();
         self.write_tx = Some(write_tx);
+        self.estop_tx = Some(estop_tx);
 
         let cfg = self.config.clone();
         let thread_name = format!("ble-io-{}", self.name);
@@ -243,6 +249,7 @@ impl BluetoothTransport for BleTransport {
                     cfg,
                     stop,
                     write_rx,
+                    estop_rx,
                     open_tx,
                     &mut on_data,
                     &mut on_state,
@@ -270,6 +277,7 @@ impl BluetoothTransport for BleTransport {
     fn disconnect(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.write_tx = None;
+        self.estop_tx = None;
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -285,6 +293,17 @@ impl BluetoothTransport for BleTransport {
             return Err(TransportError::NotConnected);
         }
         self.write_tx
+            .as_ref()
+            .ok_or(TransportError::NotConnected)?
+            .send(bytes.to_vec())
+            .map_err(|_| TransportError::PortLost("BLE I/O thread stopped".into()))
+    }
+
+    fn send_estop(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        if !self.connected {
+            return Err(TransportError::NotConnected);
+        }
+        self.estop_tx
             .as_ref()
             .ok_or(TransportError::NotConnected)?
             .send(bytes.to_vec())
@@ -314,6 +333,7 @@ async fn run(
     cfg: BleConfig,
     stop: Arc<AtomicBool>,
     write_rx: mpsc::Receiver<Vec<u8>>,
+    mut estop_rx: tokio_mpsc::UnboundedReceiver<Vec<u8>>,
     open_tx: mpsc::Sender<Result<(), TransportError>>,
     on_data: &mut DataCb,
     on_state: &mut StateCb,
@@ -449,13 +469,10 @@ async fn run(
     let _ = open_tx.send(Ok(()));
     on_state(TransportEvent::Connected);
 
-    let mut last_poll = tokio::time::Instant::now();
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        while let Ok(frame) = write_rx.try_recv() {
-            for part in frame.chunks(chunk) {
+    // One frame → MTU-sized GATT writes; a write failure tears the link down (unchanged).
+    macro_rules! write_frame {
+        ($frame:expr) => {{
+            for part in $frame.chunks(chunk) {
                 if let Err(e) = peripheral.write(&write_char, part, write_type).await {
                     on_state(TransportEvent::Error(TransportError::WriteFailed(e.to_string())));
                     let _ = peripheral.disconnect().await;
@@ -466,8 +483,33 @@ async fn run(
                     tokio::time::sleep(cfg.chunk_delay).await;
                 }
             }
+        }};
+    }
+
+    let mut last_poll = tokio::time::Instant::now();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        // Highest priority: an estop jumps the queue and drops the queued (motion) frames.
+        if let Ok(frame) = estop_rx.try_recv() {
+            while write_rx.try_recv().is_ok() {}
+            write_frame!(frame);
+            continue;
+        }
+        while let Ok(frame) = write_rx.try_recv() {
+            write_frame!(frame);
         }
         tokio::select! {
+            // `biased;` polls top-to-bottom, so an estop always wins over a notification or
+            // the idle tick.
+            biased;
+            maybe_estop = estop_rx.recv() => {
+                if let Some(frame) = maybe_estop {
+                    while write_rx.try_recv().is_ok() {}
+                    write_frame!(frame);
+                }
+            }
             maybe = notifications.next() => {
                 if let Some(n) = maybe {
                     on_data(&n.value);
