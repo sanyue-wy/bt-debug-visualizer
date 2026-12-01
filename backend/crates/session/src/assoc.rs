@@ -132,6 +132,17 @@ impl Core {
     }
 }
 
+/// Outcome of [`Client::call_with_policy`].
+///
+/// `seq` and `attempts` are filled even when `result` is an error, so the v1.3 action layer can
+/// still build an [`crate::ops::ActionOutcome`] from a send that never got an answer (`0x31`
+/// reports its retry count; a timed-out `0x32..0x34` still echoes the seq it used).
+pub struct CallReport {
+    pub result: Result<Frame, ClientError>,
+    pub seq: u8,
+    pub attempts: u8,
+}
+
 /// Association client shared by the byte pipeline (responses in) and the session actor
 /// (requests out).
 pub struct Client {
@@ -232,17 +243,39 @@ impl Client {
         cmd: u8,
         payload: Vec<u8>,
         class: RequestClass,
-        mut send: F,
+        send: F,
     ) -> Result<Frame, ClientError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        self.call_with_policy(cmd, payload, class, self.policy(), send).await.result
+    }
+
+    /// Like [`call`], but with an **explicit** retry policy and reporting the seq that was used
+    /// and how many transmissions went out.
+    ///
+    /// The `0x31..0x34` action layer needs both even when the call ends in a timeout: the ACK
+    /// wait for an action is `profile.action_timeout_ms` (never the global 500 ms), and the
+    /// `ActionOutcome` echo carries `seq` and the `0x31` retry count (`attempts`).
+    pub async fn call_with_policy<F>(
+        &self,
+        cmd: u8,
+        payload: Vec<u8>,
+        class: RequestClass,
+        policy: RetryPolicy,
+        mut send: F,
+    ) -> CallReport
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
         let (seq, mut rx) = {
             let mut core = self.core.lock().unwrap();
             if !core.link_up {
-                return Err(ClientError::LinkDown);
+                return CallReport { seq: 0, attempts: 0, result: Err(ClientError::LinkDown) };
             }
-            let seq = core.allocate().ok_or(ClientError::SeqExhausted)?;
+            let Some(seq) = core.allocate() else {
+                return CallReport { seq: 0, attempts: 0, result: Err(ClientError::SeqExhausted) };
+            };
             let (tx, rx) = oneshot::channel();
             core.pending.insert(seq, Pending { cmd, tx });
             (seq, rx)
@@ -252,33 +285,32 @@ impl Client {
             Ok(frame) => frame,
             Err(e) => {
                 self.abort(seq);
-                return Err(ClientError::Encode(e.to_string()));
+                return CallReport { seq, attempts: 0, result: Err(ClientError::Encode(e.to_string())) };
             }
         };
         let wire = match framing::encode(&request.encode()) {
             Ok(wire) => wire,
             Err(e) => {
                 self.abort(seq);
-                return Err(ClientError::Encode(e.to_string()));
+                return CallReport { seq, attempts: 0, result: Err(ClientError::Encode(e.to_string())) };
             }
         };
 
-        let policy = self.policy();
         let dedup = self.action_dedup();
         let attempts = if class.retries(dedup) { policy.max_attempts.max(1) } else { 1 };
         for attempt in 1..=attempts {
             if !self.is_link_up() {
                 self.abort(seq);
-                return Err(ClientError::LinkDown);
+                return CallReport { seq, attempts: attempt, result: Err(ClientError::LinkDown) };
             }
             if let Err(e) = send(&wire) {
                 self.abort(seq);
-                return Err(ClientError::Send(e));
+                return CallReport { seq, attempts: attempt, result: Err(ClientError::Send(e)) };
             }
             match tokio::time::timeout(policy.timeout, &mut rx).await {
-                Ok(Ok(frame)) => return Ok(frame),
+                Ok(Ok(frame)) => return CallReport { seq, attempts: attempt, result: Ok(frame) },
                 // Sender dropped: link was lost while waiting.
-                Ok(Err(_)) => return Err(ClientError::LinkDown),
+                Ok(Err(_)) => return CallReport { seq, attempts: attempt, result: Err(ClientError::LinkDown) },
                 Err(_) => {
                     tracing::debug!(
                         target: "audit",
@@ -292,9 +324,9 @@ impl Client {
         // Plan B firmware (proto_ver < 0x0100) cannot de-duplicate actions, so a timed-out
         // SAVE / calibration may or may not have run: the UI must ask the user to read back.
         if class == RequestClass::Action && !dedup {
-            return Err(ClientError::OutcomeUnknown { attempts });
+            return CallReport { seq, attempts, result: Err(ClientError::OutcomeUnknown { attempts }) };
         }
-        Err(ClientError::Timeout { attempts })
+        CallReport { seq, attempts, result: Err(ClientError::Timeout { attempts }) }
     }
 
     fn abort(&self, seq: u8) {

@@ -1,0 +1,255 @@
+//! Integration tests for the v1.3 action layer (`0x31..0x34`), the dual-speed `PING`
+//! keepalive and the telemetry window (appendix A v1.3 §2/§3, `docs/ws_v13_contract.md`).
+//!
+//! A mock link decodes each host request and injects a forged response through
+//! [`session::Client::on_frame`], so the whole send → ACK → outcome path is exercised without
+//! hardware. Timing assertions are deliberately order/count based (or `≤ 50 ms`), never exact.
+
+use errors::UNSUPPORTED_PARAM;
+use framing::Deframer;
+use protocol::{
+    encode_motor_ctrl_response, encode_servo_ctrl_response, parse_motor_ctrl, parse_servo_ctrl,
+    Frame, HelloCaps, MotorCtrlAck, ResultCode, ServoCtrlAck, CAP_ESTOP, CAP_MOTOR_CTRL,
+    CAP_SERVO_CTRL, CMD_ESTOP, CMD_MOTOR_CTRL, CMD_PING, CMD_SERVO_CTRL,
+};
+use pdef::ModelTable;
+use session::ops::NO_RESULT_BYTE;
+use session::{Client, RetryPolicy, Session};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+fn table() -> ModelTable {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../config.sample/pdef/HC-05/car_primary.json");
+    let text = std::fs::read_to_string(&path).expect("sample table");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    serde_json::from_value(v["payload"].clone()).expect("payload")
+}
+
+/// A mock link: `handler` turns each decoded request into the response frames to inject
+/// (empty = stay silent, which drives the timeout paths). Every request is counted.
+struct Harness {
+    session: Session,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    total: Arc<AtomicUsize>,
+    cmds: Arc<Mutex<Vec<u8>>>,
+    _mock: tokio::task::JoinHandle<()>,
+}
+
+impl Harness {
+    fn with_caps(caps: u32, handler: impl Fn(&Frame) -> Vec<Frame> + Send + 'static) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let client = Arc::new(Client::new(RetryPolicy::default(), true));
+        client.set_link(true);
+        let c = client.clone();
+        let total = Arc::new(AtomicUsize::new(0));
+        let t = total.clone();
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let cc = cmds.clone();
+        let _mock = tokio::spawn(async move {
+            let mut d = Deframer::new();
+            while let Some(chunk) = rx.recv().await {
+                for payload in d.push(&chunk).into_iter().flatten() {
+                    let Ok(req) = Frame::decode(&payload) else { continue };
+                    t.fetch_add(1, Ordering::SeqCst);
+                    cc.lock().unwrap().push(req.cmd);
+                    for resp in handler(&req) {
+                        c.on_frame(&resp);
+                    }
+                }
+            }
+        });
+        let mut session = Session::new(client, table(), None);
+        session.hello_caps = HelloCaps { caps, ..HelloCaps::default() };
+        Self { session, tx, total, cmds, _mock }
+    }
+
+    /// A fresh `send` closure over the mock link. `'static` so it does not borrow the harness,
+    /// leaving the session free to be borrowed mutably while it sends.
+    fn sender(&self) -> impl FnMut(&[u8]) -> Result<(), String> + 'static {
+        let tx = self.tx.clone();
+        move |bytes: &[u8]| tx.send(bytes.to_vec()).map_err(|e| e.to_string())
+    }
+
+    fn sent(&self) -> usize {
+        self.total.load(Ordering::SeqCst)
+    }
+
+    fn sent_to(&self, cmd: u8) -> usize {
+        self.cmds.lock().unwrap().iter().filter(|c| **c == cmd).count()
+    }
+}
+
+fn accept(cmd: u8, seq: u8, payload: Vec<u8>) -> Vec<Frame> {
+    vec![Frame::response(cmd, seq, ResultCode::Accepted, payload).unwrap()]
+}
+
+#[tokio::test]
+async fn motor_ctrl_ack_order_and_outcome_fields() {
+    let mut h = Harness::with_caps(CAP_MOTOR_CTRL, |req| match req.cmd {
+        CMD_MOTOR_CTRL => {
+            let m = parse_motor_ctrl(&req.payload).unwrap();
+            accept(
+                CMD_MOTOR_CTRL,
+                req.seq,
+                encode_motor_ctrl_response(MotorCtrlAck { motor_id: m.motor_id, mode: m.mode }),
+            )
+        }
+        _ => Vec::new(),
+    });
+    let mut send = h.sender();
+    let out = h.session.motor_ctrl(0, 1, 100.0, 1000, &mut send).await.unwrap();
+
+    assert_eq!(out.cmd, CMD_MOTOR_CTRL);
+    assert!(out.ok);
+    assert_eq!(out.result, ResultCode::Accepted.byte());
+    assert_eq!(out.attempts, 1);
+    assert!(!out.unconfirmed);
+    assert_eq!(out.motor_id, Some(0));
+    assert_eq!(out.mode, Some(1));
+    assert_eq!(h.sent_to(CMD_MOTOR_CTRL), 1);
+    assert!(out.latency.sent_to_ack_ms.is_some());
+    // No measurement channel is buffered, so only the first two segments exist.
+    assert!(out.latency.sent_to_motion_ms.is_none());
+}
+
+#[tokio::test]
+async fn estop_resends_five_times_and_is_ok_without_any_answer() {
+    // Silent device: every estop attempt times out.
+    let mut h = Harness::with_caps(CAP_ESTOP, |_req| Vec::new());
+    let mut send = h.sender();
+    let started = Instant::now();
+    let out = h.session.estop(&mut send).await.expect("estop must never be Err");
+
+    assert_eq!(out.cmd, CMD_ESTOP);
+    assert_eq!(out.attempts, 5, "100 ms × 5 transmissions");
+    assert!(out.unconfirmed, "no answer → outcome unknown");
+    assert_eq!(out.result, NO_RESULT_BYTE);
+    assert_eq!(h.sent_to(CMD_ESTOP), 5);
+    // Four 100 ms waits between five sends; a loose lower bound avoids flakiness.
+    assert!(started.elapsed() >= Duration::from_millis(350));
+}
+
+#[tokio::test]
+async fn estop_first_try_ack_reports_one_attempt() {
+    let mut h = Harness::with_caps(CAP_ESTOP, |req| accept(CMD_ESTOP, req.seq, Vec::new()));
+    let mut send = h.sender();
+    let out = h.session.estop(&mut send).await.unwrap();
+    assert!(out.ok);
+    assert_eq!(out.attempts, 1);
+    assert_eq!(out.result, ResultCode::Accepted.byte());
+    assert_eq!(h.sent_to(CMD_ESTOP), 1);
+}
+
+#[tokio::test]
+async fn non_idempotent_action_is_sent_exactly_once() {
+    // Silent device; a short profile ACK timeout keeps the test fast.
+    let mut h = Harness::with_caps(CAP_SERVO_CTRL, |_req| Vec::new());
+    h.session.profile.action_timeout_ms = 60;
+    let mut send = h.sender();
+
+    let out = h.session.servo_ctrl(0, 10.0, 0, &mut send).await.unwrap();
+    assert_eq!(out.cmd, CMD_SERVO_CTRL);
+    assert!(out.unconfirmed, "timeout means unconfirmed, may have executed");
+    assert_eq!(out.result, NO_RESULT_BYTE);
+    assert_eq!(out.attempts, 1);
+    assert_eq!(h.sent_to(CMD_SERVO_CTRL), 1, "non-idempotent actions never auto-resend");
+    assert!(out.latency.sent_to_ack_ms.is_none(), "no ACK → no first segment");
+}
+
+#[tokio::test]
+async fn ping_is_dual_speed_and_independent_of_action_ack_timing() {
+    let mut h = Harness::with_caps(CAP_MOTOR_CTRL | CAP_ESTOP, |req| match req.cmd {
+        CMD_PING => accept(CMD_PING, req.seq, Vec::new()),
+        CMD_ESTOP => accept(CMD_ESTOP, req.seq, Vec::new()),
+        CMD_MOTOR_CTRL => {
+            let m = parse_motor_ctrl(&req.payload).unwrap();
+            accept(
+                CMD_MOTOR_CTRL,
+                req.seq,
+                encode_motor_ctrl_response(MotorCtrlAck { motor_id: m.motor_id, mode: m.mode }),
+            )
+        }
+        _ => Vec::new(),
+    });
+    let mut send = h.sender();
+
+    // Idle cadence.
+    assert_eq!(h.session.ping_interval_ms(), 2000);
+
+    // A due PING records a pure RTT on its own clock.
+    let t0 = Instant::now();
+    h.session.keepalive.schedule_after(t0);
+    let rtt = h.session.keepalive_ping(t0 + Duration::from_millis(2000), &mut send).await.unwrap();
+    assert!(rtt.is_some(), "armed + due PING goes out and is answered");
+    let rtt = rtt.unwrap();
+
+    // Motion (mode != 0) switches to 400 ms; a stop returns to 2000 ms.
+    let moving = h.session.motor_ctrl(0, 1, 50.0, 0, &mut send).await.unwrap();
+    assert_eq!(h.session.ping_interval_ms(), 400);
+    let stopped = h.session.motor_ctrl(0, 0, 0.0, 0, &mut send).await.unwrap();
+    assert_eq!(h.session.ping_interval_ms(), 2000);
+
+    // The action's ACK timer is its own: it is measured every time, while the keepalive RTT
+    // rides alongside on a separate timer and is never folded into it.
+    assert!(moving.latency.sent_to_ack_ms.is_some());
+    assert!(stopped.latency.sent_to_ack_ms.is_some());
+    assert_eq!(moving.latency.ping_rtt_ms, Some(rtt));
+
+    // ESTOP (idempotent) returns the cadence to idle.
+    let _ = h.session.estop(&mut send).await.unwrap();
+    assert_eq!(h.session.ping_interval_ms(), 2000);
+}
+
+#[tokio::test]
+async fn caps_zero_rejects_all_four_actions_without_sending_bytes() {
+    let mut h = Harness::with_caps(0, |_req| Vec::new());
+    let mut send = h.sender();
+
+    let outcomes = [
+        h.session.estop(&mut send).await,
+        h.session.motor_ctrl(0, 1, 10.0, 0, &mut send).await,
+        h.session.servo_ctrl(0, 10.0, 0, &mut send).await,
+        h.session.chassis_move(1, 10.0, 10.0, 0, &mut send).await,
+    ];
+    for res in outcomes {
+        let err = res.expect_err("capability gate must reject");
+        assert_eq!(err.code, UNSUPPORTED_PARAM);
+    }
+    assert_eq!(h.sent(), 0, "no byte may leave the host for a v1.2 (caps = 0) device");
+}
+
+#[tokio::test]
+async fn servo_ctrl_backfills_the_device_clamped_angle() {
+    // The device clamps to 42.0 regardless of the request, so the echo proves the backfill.
+    let mut h = Harness::with_caps(CAP_SERVO_CTRL, |req| match req.cmd {
+        CMD_SERVO_CTRL => {
+            let s = parse_servo_ctrl(&req.payload).unwrap();
+            accept(
+                CMD_SERVO_CTRL,
+                req.seq,
+                encode_servo_ctrl_response(ServoCtrlAck { servo_id: s.servo_id, clamped_deg: 42.0 }),
+            )
+        }
+        _ => Vec::new(),
+    });
+    let mut send = h.sender();
+    let out = h.session.servo_ctrl(0, 10.0, 0, &mut send).await.unwrap();
+    assert!(out.ok);
+    assert_eq!(out.clamped_deg, Some(42.0), "UI adopts the clamped value, not the request");
+}
+
+#[tokio::test]
+async fn telemetry_window_is_bounded_and_ordered() {
+    let mut h = Harness::with_caps(CAP_MOTOR_CTRL, |_req| Vec::new());
+    for i in 0..600u32 {
+        h.session.on_telemetry(0x11, i, &[i as f32, 0.0]);
+    }
+    let win = h.session.telemetry_window(0x11, 512);
+    assert_eq!(win.len(), 512, "window is capped");
+    assert_eq!(win.first().unwrap().0, 600u32 - 512, "oldest samples are dropped");
+    assert_eq!(win.last().unwrap().0, 599);
+    assert!(h.session.telemetry_window(0x7f, 10).is_empty());
+}

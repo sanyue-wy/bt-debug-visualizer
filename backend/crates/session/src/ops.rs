@@ -10,22 +10,24 @@
 //!   the items that already succeeded;
 //! - only a fully applied group whose readback matches bumps the parameter-set version.
 
-use crate::assoc::{Client, ClientError, RequestClass};
+use crate::assoc::{CallReport, Client, ClientError, RequestClass, RetryPolicy};
 use crate::paramset::{ChangeEntry, ChangeResult, ParamSet};
 use device::DeviceState;
 use gate::Gate;
-use pdef::{Access, ActiveProfile, DType, ModelTable, ParamMeta};
+use pdef::{Access, ActiveProfile, DType, LimitRange, ModelTable, MotorLimits, ParamMeta, TelemetryFieldKind};
 use protocol::{
-    encode_get, encode_list_request, encode_pset_version, encode_report_rate, encode_set,
-    encode_zero_calib, parse_get_response, parse_list_response, parse_report_rate,
-    parse_set_response, Frame, HelloCaps, HelloInfo, ParamId, ResultCode, Value, ValueType,
-    CMD_CHASSIS_MOVE, CMD_GET, CMD_HELLO, CMD_LIST, CMD_MOTOR_CTRL, CMD_PSET_VERSION,
-    CMD_REPORT_RATE, CMD_SAVE, CMD_SERVO_CTRL, CMD_SET, CMD_ZERO_CALIB, PROTO_VER_V1_3,
+    encode_chassis_move, encode_estop, encode_get, encode_list_request, encode_motor_ctrl,
+    encode_pset_version, encode_report_rate, encode_servo_ctrl, encode_set, encode_zero_calib,
+    parse_chassis_move_response, parse_get_response, parse_list_response, parse_motor_ctrl_response,
+    parse_report_rate, parse_servo_ctrl_response, parse_set_response, ChassisMove, Frame, HelloCaps,
+    HelloInfo, MotorCtrl, ParamId, ResultCode, ServoCtrl, Telemetry, Value, ValueType, CMD_CHASSIS_MOVE,
+    CMD_ESTOP, CMD_GET, CMD_HELLO, CMD_LIST, CMD_MOTOR_CTRL, CMD_PING, CMD_PSET_VERSION,
+    CMD_REPORT_RATE, CMD_SAVE, CMD_SERVO_CTRL, CMD_SET, CMD_TELEMETRY, CMD_ZERO_CALIB, PROTO_VER_V1_3,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Highest protocol version this host speaks: `0x0100` = v1.2 appendix, `0x0103` = v1.3.
 /// A device reporting anything above this is refused (1005); anything at or below is accepted,
@@ -37,6 +39,83 @@ pub const PROTO_ACTION_DEDUP: u16 = 0x0100;
 pub const MAX_BATCH: usize = 16;
 /// Servo debug module: fixed angle slots `SERVO1_ANGLE` … `SERVO8_ANGLE` in the pdef.
 pub const MAX_SERVOS: u8 = 8;
+
+/// `0x31`: gap between estop re-sends while no answer arrives (appendix A v1.3 §3).
+pub const ESTOP_RETRY_MS: u64 = 100;
+/// `0x31`: total transmissions, i.e. initial send + 4 re-sends.
+pub const ESTOP_MAX_ATTEMPTS: u8 = 5;
+/// v1.3 `CMD_PING` keepalive cadence when the car is idle (appendix A v1.3 §2).
+pub const PING_INTERVAL_IDLE_MS: u32 = 2000;
+/// v1.3 `CMD_PING` keepalive cadence while an action is moving (appendix A v1.3 §2).
+pub const PING_INTERVAL_MOTION_MS: u32 = 400;
+/// One `CMD_PING` round-trip budget; a missing pong only skips that RTT sample.
+pub const PING_TIMEOUT_MS: u64 = 500;
+/// Samples kept per telemetry channel (frontend waveform + AutoTuner step response).
+pub const TELEMETRY_WINDOW_CAP: usize = 512;
+
+/// v1.3 telemetry channel numbers (WS contract §1, appendix A v1.3 §4).
+pub const TELEM_CH_DIAG: u8 = 0x10; // 实测速度 measured_v_mmps (chassis motion)
+pub const TELEM_CH_MOTOR: u8 = 0x11; // 电机 实测
+pub const TELEM_CH_SERVO: u8 = 0x12; // 舵机/升降 servo_cur_deg
+
+/// Dual-speed `CMD_PING` scheduler.
+///
+/// Deliberately its **own** clock: the watchdog feed and the pure RTT share one PING, but this
+/// timer never merges with an action's ACK wait (appendix A v1.3 §2). The action layer only
+/// *reads* [`Keepalive::last_rtt_ms`]; it never touches the schedule.
+#[derive(Debug, Clone, Default)]
+pub struct Keepalive {
+    /// `true` while a non-stop motion action is in flight → 400 ms cadence, else 2000 ms.
+    pub motion: bool,
+    /// Pure `PING` round trip of the most recent answered keepalive.
+    pub last_rtt_ms: Option<u64>,
+    next_due: Option<Instant>,
+}
+
+impl Keepalive {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current cadence: idle 2000 ms, motion 400 ms.
+    pub fn interval_ms(&self) -> u32 {
+        if self.motion {
+            PING_INTERVAL_MOTION_MS
+        } else {
+            PING_INTERVAL_IDLE_MS
+        }
+    }
+
+    /// A PING is due once the schedule is armed and its deadline has passed.
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.next_due.is_some_and(|d| now >= d)
+    }
+
+    /// Switch cadence; a pending deadline is kept (the next [`Keepalive::schedule_after`] uses
+    /// the new interval).
+    pub fn set_motion(&mut self, active: bool) {
+        self.motion = active;
+    }
+
+    /// Arm/restart the schedule one interval ahead of `now`.
+    pub fn schedule_after(&mut self, now: Instant) {
+        self.next_due = Some(now + Duration::from_millis(self.interval_ms() as u64));
+    }
+
+    /// One answered PING: record the RTT (the same PING also fed the firmware watchdog).
+    pub fn on_pong(&mut self, rtt_ms: u64) {
+        self.last_rtt_ms = Some(rtt_ms);
+    }
+}
+
+/// One buffered `0x41` sample. `at` is the host ingest instant, used to correlate a sample with
+/// an action's `t_ack` for the third latency segment.
+#[derive(Debug, Clone)]
+struct TelemetrySample {
+    ts_ms: u32,
+    at: Instant,
+    values: Vec<f32>,
+}
 
 /// Parameter ID for a 1-based servo slot. The range is the UI/protocol contract; the pdef and
 /// firmware decide which slots actually exist.
@@ -319,6 +398,13 @@ pub struct Session {
     /// Profile the session runs against: the device-model profile once matched, otherwise
     /// [`ActiveProfile::generic_v1_2`]. Wave 3 fills this from the matched profile.
     pub profile: ActiveProfile,
+    /// Host-side `0x41` window: one bounded deque per channel, written on the push path and
+    /// read by [`Session::telemetry_window`].
+    telemetry: HashMap<u8, VecDeque<TelemetrySample>>,
+    /// Subscription epoch; bumped by [`Session::subscribe_telemetry`] so stale samples drop.
+    telemetry_epoch: u64,
+    /// Dual-speed `PING` scheduler (watchdog + pure RTT), kept apart from action ACK timing.
+    pub keepalive: Keepalive,
 }
 
 impl Session {
@@ -336,6 +422,9 @@ impl Session {
             report_hz: 50,
             hello_caps: HelloCaps::default(),
             profile: ActiveProfile::generic_v1_2(),
+            telemetry: HashMap::new(),
+            telemetry_epoch: 0,
+            keepalive: Keepalive::new(),
         }
     }
 
@@ -1047,6 +1136,174 @@ impl Session {
 
     // -- v1.3 actions: signatures frozen in Wave 1, bodies written by T2 (Wave 2) --------
 
+    /// Capability gate for `0x31..0x34`: fail closed before any byte leaves the host.
+    fn action_caps_gate(&self, cmd: u8) -> Result<(), OpsError> {
+        if self.supports(cmd) {
+            Ok(())
+        } else {
+            Err(OpsError::new(
+                errors::UNSUPPORTED_PARAM,
+                format!("设备未声明 {cmd:#04X} 的能力位（HELLO caps 不含 required_caps），拒绝下发"),
+            ))
+        }
+    }
+
+    /// ACK wait for a non-idempotent `0x32..0x34`: the profile's value, never a literal.
+    fn action_policy(&self) -> RetryPolicy {
+        RetryPolicy {
+            timeout: Duration::from_millis(self.profile.action_timeout_ms.max(1) as u64),
+            max_attempts: 1,
+        }
+    }
+
+    /// Timed single-shot send of one `0x32..0x34` payload (class `Action`, `max_attempts = 1`):
+    /// returns the client report plus the latency snapshot at the ACK (or at the timeout).
+    async fn timed_action<F>(
+        &self,
+        cmd: u8,
+        payload: Vec<u8>,
+        measure_ch: Option<u8>,
+        send: &mut F,
+    ) -> (CallReport, ActionLatency)
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let policy = self.action_policy();
+        let t_sent = Instant::now();
+        let report = self
+            .client
+            .call_with_policy(cmd, payload, RequestClass::Action, policy, send)
+            .await;
+        let t_ack = Instant::now();
+        let latency = if report.result.is_ok() {
+            self.make_latency(measure_ch, t_sent, Some(t_ack))
+        } else {
+            self.make_latency(measure_ch, t_sent, None)
+        };
+        (report, latency)
+    }
+
+    /// The telemetry channel that carries an action's `measured` value, `None` when the profile
+    /// declares no such field ("无测量通道仅前两段").
+    fn measured_field_index(&self, ch: u8) -> Option<usize> {
+        let def = self.profile.telemetry_channel(ch)?;
+        def.fields.iter().position(|f| f.kind == TelemetryFieldKind::Measured)
+    }
+
+    /// First buffered sample on `ch`, observed between `t_sent` and `t_ack`, whose `measured`
+    /// magnitude exceeds `profile.telem_motion_threshold` — the third latency segment.
+    ///
+    /// The scan is deliberately non-blocking: the action returns synchronously at the ACK, so
+    /// only frames already ingested during the call can be used. Movement that only starts after
+    /// the ACK is observed by the AutoTuner's own `on_telemetry` feed, not here.
+    fn first_motion_instant(&self, ch: u8, t_sent: Instant, t_ack: Instant) -> Option<Instant> {
+        let idx = self.measured_field_index(ch)?;
+        let thr = self.profile.telem_motion_threshold;
+        let buf = self.telemetry.get(&ch)?;
+        buf.iter()
+            .filter(|s| s.at >= t_sent && s.at <= t_ack)
+            .find(|s| s.values.get(idx).is_some_and(|v| v.abs() > thr))
+            .map(|s| s.at)
+    }
+
+    /// Snapshot the three-segment latency at the ACK (`t_ack = None` when nothing was answered).
+    /// The pure `PING` RTT rides alongside, never merged into these timers.
+    fn make_latency(&self, measure_ch: Option<u8>, t_sent: Instant, t_ack: Option<Instant>) -> ActionLatency {
+        let mut lat = ActionLatency { ping_rtt_ms: self.keepalive.last_rtt_ms, ..Default::default() };
+        if let Some(t_ack) = t_ack {
+            let s2a = t_ack.saturating_duration_since(t_sent).as_millis() as u64;
+            lat.sent_to_ack_ms = Some(s2a);
+            if let Some(ch) = measure_ch {
+                if let Some(at) = self.first_motion_instant(ch, t_sent, t_ack) {
+                    let s2m = at.saturating_duration_since(t_sent).as_millis() as u64;
+                    lat.sent_to_motion_ms = Some(s2m);
+                    lat.ack_to_motion_ms = Some(s2m.saturating_sub(s2a));
+                }
+            }
+        }
+        lat
+    }
+
+    /// `0x32` clamp: the pdef profile range intersected with the runtime (gate) range. The
+    /// gate-side intersection is supplied by T1 in the `gate` crate; until it lands the neutral
+    /// (unbounded) range is used, so the clamp matches the profile exactly.
+    fn clamp_motor(&self, id: u8, mode: u8, target: f32) -> f32 {
+        if mode == 0 {
+            return target; // stop: no magnitude to clamp
+        }
+        let gate = LimitRange::new(f32::NEG_INFINITY, f32::INFINITY);
+        if let Some(r) = self.profile.effective_limits(id, mode, gate) {
+            if r.is_sane() {
+                return r.clamp(target);
+            }
+        }
+        // Unknown model (no profile file): appendix A v1.3 §3 conservative ceilings.
+        let cons = MotorLimits::conservative();
+        match mode {
+            1 => cons.speed_mmps.clamp(target),
+            2 => cons.position_mm.clamp(target),
+            3 => cons.open_loop_pct.clamp(target),
+            _ => target,
+        }
+    }
+
+    /// `0x33`: refuse an angle outside the profile's `request_deg` before sending.
+    fn servo_request_angle(&self, id: u8, angle: f32) -> Result<f32, OpsError> {
+        match self.profile.servo(id) {
+            Some(s) if s.request_deg.is_sane() => {
+                if s.request_deg.contains(angle) {
+                    Ok(angle)
+                } else {
+                    Err(OpsError::new(
+                        errors::DOWNSTREAM_OUT_OF_RANGE,
+                        format!(
+                            "请求角度 {angle} 超出舵机 {id} 允许范围 [{}, {}]",
+                            s.request_deg.min, s.request_deg.max
+                        ),
+                    ))
+                }
+            }
+            _ => Ok(angle),
+        }
+    }
+
+    /// `0x34` magnitude clamp (forward/turn/strafe); skipped for the generic profile.
+    fn clamp_chassis_value(&self, mode: u8, value: f32) -> f32 {
+        if self.profile.is_generic() {
+            return value;
+        }
+        let c = &self.profile.chassis;
+        let lim = match mode {
+            1 => c.max_distance_mm,
+            2 => c.max_turn_deg,
+            3 => c.max_strafe_mm,
+            _ => return value,
+        };
+        if lim > 0.0 {
+            value.clamp(-lim, lim)
+        } else {
+            value
+        }
+    }
+
+    /// `0x34` speed clamp; skipped for the generic profile.
+    fn clamp_chassis_speed(&self, speed: f32) -> f32 {
+        if self.profile.is_generic() {
+            return speed;
+        }
+        let r = self.profile.chassis.speed_mmps;
+        if r.is_sane() && r.max > 0.0 {
+            r.clamp(speed)
+        } else {
+            speed
+        }
+    }
+
+    /// A successful motion action arms the 400 ms PING cadence; a stop/estop returns to 2000 ms.
+    fn note_motion(&mut self, active: bool) {
+        self.keepalive.set_motion(active);
+    }
+
     /// `CMD_ESTOP (0x31)`: idempotent safety stop.
     ///
     /// Contract: jump the queue (ahead of any queued motion frame), clear pending motion
@@ -1054,11 +1311,44 @@ impl Session {
     /// stays silent — the UI must show "已发送" rather than a failure. Never blocked by the
     /// capability gate: ESTOP is allowed whenever `CAP_ESTOP` is advertised, and the button
     /// is simply greyed out when it is not.
-    pub async fn estop<F>(&mut self, _send: &mut F) -> Result<ActionOutcome, OpsError>
+    pub async fn estop<F>(&mut self, send: &mut F) -> Result<ActionOutcome, OpsError>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        todo!("T2 (wave2/transport): 0x31 ESTOP — 插队发送 + 100 ms × 5 重发，见 docs/ws_v13_contract.md")
+        self.action_caps_gate(CMD_ESTOP)?;
+        // Idempotent → class `Write` always retries; the schedule is 100 ms × 5, independent of
+        // the action ACK timer.
+        let policy = RetryPolicy {
+            timeout: Duration::from_millis(ESTOP_RETRY_MS),
+            max_attempts: ESTOP_MAX_ATTEMPTS,
+        };
+        let t_sent = Instant::now();
+        let report = self
+            .client
+            .call_with_policy(CMD_ESTOP, encode_estop(), RequestClass::Write, policy, send)
+            .await;
+        let t_ack = Instant::now();
+        // ESTOP halts motion: the device goes idle, clears its watchdog → back to idle cadence.
+        self.keepalive.set_motion(false);
+        let latency = if report.result.is_ok() {
+            self.make_latency(None, t_sent, Some(t_ack))
+        } else {
+            self.make_latency(None, t_sent, None)
+        };
+        let mut outcome = match report.result {
+            Ok(frame) => {
+                let result = frame.result.unwrap_or(ResultCode::Accepted);
+                if result == ResultCode::Accepted {
+                    ActionOutcome::accepted(CMD_ESTOP, report.seq, latency)
+                } else {
+                    ActionOutcome::rejected(CMD_ESTOP, report.seq, result, "设备拒绝急停", latency)
+                }
+            }
+            // Never an error: the UI must show "已发送" even when the device stays silent.
+            Err(_) => ActionOutcome::unacknowledged(CMD_ESTOP, report.seq, latency),
+        };
+        outcome.attempts = report.attempts;
+        Ok(outcome)
     }
 
     /// `CMD_MOTOR_CTRL (0x32)`: one motor/wheel/lift target.
@@ -1066,52 +1356,207 @@ impl Session {
     /// Non-idempotent (`max_attempts = 1`, ACK timeout = `profile.action_timeout_ms`): a
     /// timeout returns [`ActionOutcome::unacknowledged`], never a silent retry. Limits are the
     /// intersection of the profile and the `gate` rules, and the caps bit must be advertised.
-    pub async fn motor_ctrl<F>(&mut self, _id: u8, _mode: u8, _target: f32, _timeout_ms: u16, _send: &mut F) -> Result<ActionOutcome, OpsError>
+    pub async fn motor_ctrl<F>(&mut self, id: u8, mode: u8, target: f32, timeout_ms: u16, send: &mut F) -> Result<ActionOutcome, OpsError>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        todo!("T2 (wave2/transport): 0x32 MOTOR_CTRL — encode_motor_ctrl / parse_motor_ctrl_response")
+        self.action_caps_gate(CMD_MOTOR_CTRL)?;
+        let clamped = self.clamp_motor(id, mode, target);
+        let payload = encode_motor_ctrl(MotorCtrl { motor_id: id, mode, target: clamped, timeout_ms });
+        let (report, latency) = self.timed_action(CMD_MOTOR_CTRL, payload, Some(TELEM_CH_MOTOR), send).await;
+        let mut outcome = match report.result {
+            Ok(frame) => {
+                let result = frame.result.unwrap_or(ResultCode::Accepted);
+                let mut o = if result == ResultCode::Accepted {
+                    self.note_motion(mode != 0);
+                    ActionOutcome::accepted(CMD_MOTOR_CTRL, report.seq, latency)
+                } else {
+                    ActionOutcome::rejected(CMD_MOTOR_CTRL, report.seq, result, "设备拒绝电机指令", latency)
+                };
+                if let Ok(ack) = parse_motor_ctrl_response(&frame.payload) {
+                    o.motor_id = Some(ack.motor_id);
+                    o.mode = Some(ack.mode);
+                }
+                o
+            }
+            Err(_) => ActionOutcome::unacknowledged(CMD_MOTOR_CTRL, report.seq, latency),
+        };
+        outcome.attempts = report.attempts;
+        Ok(outcome)
     }
 
     /// `CMD_SERVO_CTRL (0x33)`: bucket/low-latency servo move.
     ///
     /// The answer carries `clamped_deg`; the UI must adopt the clamped value, not the request.
     /// v1.2 links keep using [`Session::write_servos`] instead (dual-mode, see ServoView.vue).
-    pub async fn servo_ctrl<F>(&mut self, _id: u8, _angle_deg: f32, _duration_ms: u16, _send: &mut F) -> Result<ActionOutcome, OpsError>
+    pub async fn servo_ctrl<F>(&mut self, id: u8, angle_deg: f32, duration_ms: u16, send: &mut F) -> Result<ActionOutcome, OpsError>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        todo!("T2 (wave2/transport): 0x33 SERVO_CTRL — encode_servo_ctrl / parse_servo_ctrl_response")
+        self.action_caps_gate(CMD_SERVO_CTRL)?;
+        let angle = self.servo_request_angle(id, angle_deg)?;
+        let payload = encode_servo_ctrl(ServoCtrl { servo_id: id, angle_deg: angle, duration_ms });
+        let (report, latency) = self.timed_action(CMD_SERVO_CTRL, payload, Some(TELEM_CH_SERVO), send).await;
+        let mut outcome = match report.result {
+            Ok(frame) => {
+                let result = frame.result.unwrap_or(ResultCode::Accepted);
+                let mut o = if result == ResultCode::Accepted {
+                    self.note_motion(true);
+                    ActionOutcome::accepted(CMD_SERVO_CTRL, report.seq, latency)
+                } else {
+                    ActionOutcome::rejected(CMD_SERVO_CTRL, report.seq, result, "设备拒绝舵机指令", latency)
+                };
+                // The UI adopts the firmware-clamped angle; fall back to the request clamp.
+                o.clamped_deg = parse_servo_ctrl_response(&frame.payload)
+                    .ok()
+                    .map(|a| a.clamped_deg)
+                    .or(Some(angle));
+                o
+            }
+            Err(_) => ActionOutcome::unacknowledged(CMD_SERVO_CTRL, report.seq, latency),
+        };
+        outcome.attempts = report.attempts;
+        Ok(outcome)
     }
 
     /// `CMD_CHASSIS_MOVE (0x34)`: stop / forward / turn / strafe.
     ///
     /// Non-idempotent. A new command interrupts the previous one; `mode = 0` disarms the
     /// device watchdog.
-    pub async fn chassis_move<F>(&mut self, _mode: u8, _value: f32, _speed: f32, _timeout_ms: u16, _send: &mut F) -> Result<ActionOutcome, OpsError>
+    pub async fn chassis_move<F>(&mut self, mode: u8, value: f32, speed: f32, timeout_ms: u16, send: &mut F) -> Result<ActionOutcome, OpsError>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        todo!("T2 (wave2/transport): 0x34 CHASSIS_MOVE — encode_chassis_move / parse_chassis_move_response")
+        self.action_caps_gate(CMD_CHASSIS_MOVE)?;
+        let value = self.clamp_chassis_value(mode, value);
+        let speed = self.clamp_chassis_speed(speed);
+        let payload = encode_chassis_move(ChassisMove { mode, value, speed, timeout_ms });
+        let (report, latency) = self.timed_action(CMD_CHASSIS_MOVE, payload, Some(TELEM_CH_DIAG), send).await;
+        let mut outcome = match report.result {
+            Ok(frame) => {
+                let result = frame.result.unwrap_or(ResultCode::Accepted);
+                let mut o = if result == ResultCode::Accepted {
+                    self.note_motion(mode != 0);
+                    ActionOutcome::accepted(CMD_CHASSIS_MOVE, report.seq, latency)
+                } else {
+                    ActionOutcome::rejected(CMD_CHASSIS_MOVE, report.seq, result, "设备拒绝底盘指令", latency)
+                };
+                o.mode = parse_chassis_move_response(&frame.payload).ok().map(|a| a.mode);
+                o
+            }
+            Err(_) => ActionOutcome::unacknowledged(CMD_CHASSIS_MOVE, report.seq, latency),
+        };
+        outcome.attempts = report.attempts;
+        Ok(outcome)
     }
 
     /// Subscribe the host to the given `0x41` telemetry channels and return the handle.
     ///
     /// The subscription is host-side bookkeeping (which channels to keep and forward, and at
-    /// what rate); the device keeps pushing per `CMD_REPORT_RATE (0x20)`.
-    pub async fn subscribe_telemetry<F>(&mut self, _channels: &[u8], _send: &mut F) -> Result<TelemetrySubscription, OpsError>
+    /// what rate); the device keeps pushing per `CMD_REPORT_RATE (0x20)`. The rate is the
+    /// session's current `report_hz`; a re-subscribe bumps `epoch` so stale samples can drop.
+    pub async fn subscribe_telemetry<F>(&mut self, channels: &[u8], send: &mut F) -> Result<TelemetrySubscription, OpsError>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        todo!("T2 (wave2/transport): 0x41 订阅 — 见 docs/ws_v13_contract.md telemetry.subscribe")
+        if channels.is_empty() {
+            return Err(OpsError::new(errors::ILLEGAL_VALUE, "至少订阅一个遥测通道"));
+        }
+        let hz = self.report_hz.max(1);
+        let policy = self.client.policy();
+        let report = self
+            .client
+            .call_with_policy(CMD_REPORT_RATE, encode_report_rate(hz), RequestClass::Write, policy, send)
+            .await;
+        match report.result {
+            Ok(frame) => {
+                let result = frame.result.unwrap_or(ResultCode::Accepted);
+                if result != ResultCode::Accepted {
+                    return Err(OpsError::new(
+                        crate::assoc::result_error_code(result).unwrap_or(errors::ILLEGAL_VALUE),
+                        "设置遥测上报率被设备拒绝",
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(OpsError::new(e.error_code().unwrap_or(errors::ILLEGAL_VALUE), e.to_string()));
+            }
+        }
+        self.telemetry_epoch = self.telemetry_epoch.wrapping_add(1);
+        Ok(TelemetrySubscription {
+            channels: channels.to_vec(),
+            report_hz: hz,
+            epoch: self.telemetry_epoch,
+        })
+    }
+
+    /// Ingest one `0x41` sample into the channel's bounded window (push path).
+    pub fn on_telemetry(&mut self, ch: u8, ts_ms: u32, values: &[f32]) {
+        let buf = self.telemetry.entry(ch).or_default();
+        if buf.len() >= TELEMETRY_WINDOW_CAP {
+            buf.pop_front();
+        }
+        buf.push_back(TelemetrySample { ts_ms, at: Instant::now(), values: values.to_vec() });
+    }
+
+    /// Push-path entry point: route a decoded device frame into the telemetry window.
+    pub fn on_frame(&mut self, frame: &Frame) {
+        if frame.cmd == CMD_TELEMETRY {
+            if let Ok(t) = Telemetry::decode(&frame.payload) {
+                self.on_telemetry(t.ch, t.ts_ms, &t.values);
+            }
+        }
     }
 
     /// Latest samples of one telemetry channel, oldest → newest, capped at `limit`.
     ///
     /// Consumed by the single-motor waveform (frontend) and by the auto-tuner's step response.
     /// Empty when the channel was never seen.
-    pub fn telemetry_window(&self, _ch: u8, _limit: usize) -> Vec<(u32, Vec<f32>)> {
-        todo!("T2 (wave2/transport): 遥测窗口环形缓冲（前端波形 + AutoTuner 阶跃响应共用）")
+    pub fn telemetry_window(&self, ch: u8, limit: usize) -> Vec<(u32, Vec<f32>)> {
+        let Some(buf) = self.telemetry.get(&ch) else {
+            return Vec::new();
+        };
+        let skip = buf.len().saturating_sub(limit);
+        buf.iter().skip(skip).map(|s| (s.ts_ms, s.values.clone())).collect()
+    }
+
+    /// Current `CMD_PING` cadence in ms (idle 2000 / motion 400). Never the action ACK timer.
+    pub fn ping_interval_ms(&self) -> u32 {
+        self.keepalive.interval_ms()
+    }
+
+    /// True when the dual-speed `PING` is due at `now`.
+    pub fn ping_due(&self, now: Instant) -> bool {
+        self.keepalive.is_due(now)
+    }
+
+    /// Keepalive PING: watchdog feed and pure RTT reuse the same PING, on its own schedule.
+    ///
+    /// Called from the host's periodic tick with the current time; returns the RTT when a PING
+    /// went out and was answered, `None` when nothing was due or the pong never came. This never
+    /// touches an action's ACK timing (appendix A v1.3 §2).
+    pub async fn keepalive_ping<F>(&mut self, now: Instant, send: &mut F) -> Result<Option<u64>, OpsError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        if !self.keepalive.is_due(now) {
+            return Ok(None);
+        }
+        let policy = RetryPolicy { timeout: Duration::from_millis(PING_TIMEOUT_MS), max_attempts: 1 };
+        let t0 = Instant::now();
+        let report = self
+            .client
+            .call_with_policy(CMD_PING, Vec::new(), RequestClass::Read, policy, send)
+            .await;
+        self.keepalive.schedule_after(now);
+        match report.result {
+            Ok(_) => {
+                let rtt = t0.elapsed().as_millis() as u64;
+                self.keepalive.on_pong(rtt);
+                Ok(Some(rtt))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     /// Parse a SET response echo (golden frame) when a caller needs the exact device value.
