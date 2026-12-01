@@ -274,6 +274,12 @@ btdbg 路径**：`0x32 motor_id=4 mode=2` 直接调 `Lift_SetHeight`，不经过
 - 另有一处**运行期**越界检查（`elevating.c:251`，超过 200 + `ELEVATING_LIMIT_MARGIN_MM` 也置
   故障），闭环过冲可能触发，与发送侧的门是两回事 —— 列为待整定设计确定。
 
+**这些偏差与 v1.3 动作通道的适用范围**（`car` 核实，供裁定优先级）：**整条 btdbg 通道只在
+`DEBUG_VISION_ENABLE == 1` 时编译**，而 `RUN_MATCH` 下该宏被 `#error` 强制为 `0`（`Match` preset
+里 `nm | grep -i btdbg` 为空）。即上文三处协议/固件偏差、以及 `0x31..0x34` 这套动作通道，都属于
+**台架/调试面**，**进不了比赛固件**。两点推论：① 裁定的紧迫性远低于业务逻辑缺陷；
+② §6.4 的"真机 v1.3 正向路径"验证**必须在调试构建上做**（比赛固件不含该通道，刷上去也测不到）。
+
 **两个会被误当成 bug 的行为**（测试与现场须知）：
 
 - **`timeout_ms = 0` 不是"不限时"，是自动估算**：`CMotion_EstimateTimeout` =
@@ -324,6 +330,8 @@ transport 14 + `sim_firmware` 9、bt-debugd（含 golden/AC）若干。
 
 1. **真机 v1.3 正向路径**：需要一台上报 v1.3 尾部（`caps ≠ 0`）的设备，验证
    `estop`/`motor.ctrl`/`servo.ctrl`/`chassis.move` 的实机动作、`clampedDeg` 回写与三段延迟真实数值。
+   **注意必须用调试构建**（`DEBUG_VISION_ENABLE=1`）：btdbg 通道在 `RUN_MATCH` 下被 `#error`
+   强制关闭，比赛固件里不存在，刷上去测不到（`car` 核实，见 §5.7 末）。
 2. **BLE 延迟实测**：`sentToAckMs`/`ackToMotionMs`/`sentToMotionMs` 与 PING RTT 的现场数值
    （BT24 的 6 ms 分片与连接间隔抖动是 `action_timeout_ms = 250 ms` 默认值的由来，需现场复核）。
 3. **8 小时长稳**：既有 soak 流程照跑（本报告未包含）。
