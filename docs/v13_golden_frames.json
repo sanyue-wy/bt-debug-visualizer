@@ -1,0 +1,27 @@
+{
+  "schema": "btdbg-golden-v1.3",
+  "source_tag": "btdbg-sdk-ready",
+  "source_sha": "e15ab975c0c23856c386636ba815d5b37a028fae",
+  "frames": [
+    { "name": "hello_resp_v13_example_car", "fields": { "proto_ver": 259, "caps": 79, "device_model": "example_car_warman39" }, "l2_hex": "8101000103011112131415161718191a1b1c000100000103320000004f146578616d706c655f6361725f7761726d616e3339", "wire_hex": "038101100103011112131415161718191a1b1c020101040103320101194f146578616d706c655f6361725f7761726d616e3339272600", "note": "HELLO v1.3 响应 (caps=0x4F + 尾部 model)" },
+    { "name": "estop_req", "fields": { "cmd": 49, "payload_len": 0 }, "l2_hex": "3102", "wire_hex": "0531020be900", "note": "0x31 请求 (空载荷)" },
+    { "name": "estop_resp", "fields": { "result": 0 }, "l2_hex": "b10200", "wire_hex": "03b10203633100", "note": "0x31 成功响应" },
+    { "name": "motor_req", "fields": { "motor_id": 0, "mode": 1, "target": 100.0, "timeout_ms": 1000 }, "l2_hex": "3203000142c8000003e8", "wire_hex": "033203040142c8010503e8febd00", "note": "0x32 请求" },
+    { "name": "motor_resp", "fields": { "result": 0, "motor_id": 0, "mode": 1 }, "l2_hex": "b203000001", "wire_hex": "03b203010401f04c00", "note": "0x32 成功响应" },
+    { "name": "servo_req", "fields": { "servo_id": 0, "angle_deg": 135.0, "duration_ms": 0 }, "l2_hex": "330400430700000000", "wire_hex": "033304034307010101030d7d00", "note": "0x33 请求" },
+    { "name": "servo_resp", "fields": { "result": 0, "servo_id": 0, "clamped_deg": 135.0 }, "l2_hex": "b304000043070000", "wire_hex": "03b304010343070102f30100", "note": "0x33 成功响应" },
+    { "name": "chassis_req", "fields": { "mode": 1, "value": 200.0, "speed": 150.0, "timeout_ms": 1000 }, "l2_hex": "340501434800004316000003e8", "wire_hex": "06340501434801034316010503e8313c00", "note": "0x34 请求" },
+    { "name": "chassis_resp", "fields": { "result": 0, "mode": 1 }, "l2_hex": "b4050001", "wire_hex": "03b4050401443100", "note": "0x34 成功响应" },
+    { "name": "err_range_resp", "fields": { "cmd": 50, "motor_id": 9, "result": 1 }, "l2_hex": "b206010901", "wire_hex": "08b206010901c1a100", "note": "0x32 越界 -> result=1" },
+    { "name": "err_unknowncmd_resp", "fields": { "cmd": 127, "result": 8 }, "l2_hex": "ff0708", "wire_hex": "06ff07081b6000", "note": "未知命令 -> result=8" },
+    { "name": "state_idle_reason02", "fields": { "state": 1, "reason": 2 }, "l2_hex": "40000102", "wire_hex": "0240050102f92f00", "note": "CMD_STATE(IDLE,0x02)" },
+    { "name": "state_idle_reason07", "fields": { "state": 1, "reason": 7 }, "l2_hex": "40000107", "wire_hex": "0240050107a98a00", "note": "CMD_STATE(IDLE,0x07)" },
+    { "name": "state_idle_reason08", "fields": { "state": 1, "reason": 8 }, "l2_hex": "40000108", "wire_hex": "0240050108586500", "note": "CMD_STATE(IDLE,0x08)" },
+    { "name": "state_fault_reason10", "fields": { "state": 6, "reason": 16 }, "l2_hex": "40000610", "wire_hex": "024005061052cb00", "note": "CMD_STATE(FAULT,0x10)" },
+    { "name": "state_fault_reason11", "fields": { "state": 6, "reason": 17 }, "l2_hex": "40000611", "wire_hex": "024005061142ea00", "note": "CMD_STATE(FAULT,0x11)" },
+    { "name": "state_fault_reason12", "fields": { "state": 6, "reason": 18 }, "l2_hex": "40000612", "wire_hex": "0240050612728900", "note": "CMD_STATE(FAULT,0x12)" },
+    { "name": "telem_ch10_diag", "fields": { "ch": 16, "n": 7 }, "l2_hex": "410010000003e8073f80000040000000404000004080000040a0000040c0000040e00000", "wire_hex": "02410210010603e8073f80010240010103404001034080010340a0010340c0010340e00103ce8500", "note": "CMD_TELEMETRY ch=0x10" },
+    { "name": "telem_ch11_motor1", "fields": { "ch": 17, "n": 5 }, "l2_hex": "410011000003e8050000000042c8000042c600004148000042200000", "wire_hex": "02410211010403e8050101010342c8010342c60103414801034220010339c600", "note": "CMD_TELEMETRY ch=0x11" },
+    { "name": "telem_ch12_servo", "fields": { "ch": 18, "n": 4 }, "l2_hex": "410012000003e80443070000430700004120000041200000", "wire_hex": "02410212010603e804430701034307010341200103412001032a2100", "note": "CMD_TELEMETRY ch=0x12" }
+  ]
+}
