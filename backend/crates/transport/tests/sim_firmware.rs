@@ -47,11 +47,9 @@ impl Sim {
             let left = deadline.checked_duration_since(Instant::now())?;
             match self.rx.recv_timeout(left) {
                 Ok(chunk) => {
-                    for frame in self.deframer.push(&chunk) {
-                        if let Ok(raw) = frame {
-                            if let Ok(frame) = Frame::decode(&raw) {
-                                self.ready.push_back(frame);
-                            }
+                    for raw in self.deframer.push(&chunk).into_iter().flatten() {
+                        if let Ok(frame) = Frame::decode(&raw) {
+                            self.ready.push_back(frame);
                         }
                     }
                 }

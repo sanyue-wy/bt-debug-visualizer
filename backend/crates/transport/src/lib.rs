@@ -140,14 +140,22 @@ pub trait BluetoothTransport: Send {
     fn disconnect(&mut self);
     fn is_connected(&self) -> bool;
     fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError>;
+    /// Highest-priority write path for the `0x31` estop frame: it must not wait behind queued
+    /// (motion) frames. The default is a plain [`BluetoothTransport::write`]; SPP and BLE
+    /// override it with a dedicated channel that jumps the queue and drops pending frames.
+    fn send_estop(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        self.write(bytes)
+    }
     /// Called from the transport's own I/O thread with raw byte chunks (may split frames).
-    fn on_data(&mut self, cb: Box<dyn FnMut(&[u8]) + Send>);
-    fn on_state(&mut self, cb: Box<dyn FnMut(TransportEvent) + Send>);
+    fn on_data(&mut self, cb: DataCb);
+    fn on_state(&mut self, cb: StateCb);
     fn name(&self) -> &str;
 }
 
-pub(crate) type DataCb = Box<dyn FnMut(&[u8]) + Send>;
-pub(crate) type StateCb = Box<dyn FnMut(TransportEvent) + Send>;
+/// Raw inbound byte chunks (may split frames) handed to the pipeline.
+pub type DataCb = Box<dyn FnMut(&[u8]) + Send>;
+/// Connection/lifecycle events handed to the pipeline.
+pub type StateCb = Box<dyn FnMut(TransportEvent) + Send>;
 
 // ---------------------------------------------------------------------------
 // SPP
@@ -163,6 +171,8 @@ pub struct SppTransport {
     connected: bool,
     stop: Arc<AtomicBool>,
     write_tx: Option<Sender<Vec<u8>>>,
+    /// Highest-priority channel drained ahead of `write_tx` by the writer thread.
+    estop_tx: Option<Sender<Vec<u8>>>,
     join: Option<JoinHandle<()>>,
     on_data: Option<DataCb>,
     on_state: Option<StateCb>,
@@ -176,6 +186,7 @@ impl SppTransport {
             connected: false,
             stop: Arc::new(AtomicBool::new(false)),
             write_tx: None,
+            estop_tx: None,
             join: None,
             on_data: None,
             on_state: None,
@@ -190,15 +201,19 @@ impl BluetoothTransport for SppTransport {
             return Err(TransportError::AlreadyConnected);
         }
         let mut on_data = self.on_data.take().ok_or_else(|| TransportError::Config("data callback not set".into()))?;
-        let mut on_state = self.on_state.take().ok_or_else(|| TransportError::Config("state callback not set".into()))?;
+        let on_state = self.on_state.take().ok_or_else(|| TransportError::Config("state callback not set".into()))?;
         let stop = self.stop.clone();
         stop.store(false, Ordering::SeqCst);
         let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
+        let (estop_tx, estop_rx) = mpsc::channel::<Vec<u8>>();
         let (open_tx, open_rx) = mpsc::channel::<Result<(), TransportError>>();
         self.write_tx = Some(write_tx);
+        self.estop_tx = Some(estop_tx);
 
         let port_name = self.port_name.clone();
         let params = self.params;
+        // Reader and writer both emit state events, so the callback is shared.
+        let on_state = Arc::new(Mutex::new(on_state));
         let thread_name = format!("spp-io-{port_name}");
         let join = thread::Builder::new()
             .name(thread_name)
@@ -210,11 +225,11 @@ impl BluetoothTransport for SppTransport {
                     .flow_control(serialport::FlowControl::None)
                     .timeout(params.read_timeout)
                     .open();
-                let mut port = match port {
+                let mut read_port = match port {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = open_tx.send(Err(TransportError::OpenFailed(e.to_string())));
-                        on_state(TransportEvent::Error(TransportError::OpenFailed(e.to_string())));
+                        emit(&on_state, TransportEvent::Error(TransportError::OpenFailed(e.to_string())));
                         return;
                     }
                 };
@@ -222,31 +237,46 @@ impl BluetoothTransport for SppTransport {
                     let _ = open_tx.send(Err(TransportError::ConnectTimeout));
                     return;
                 }
+                // Clone the handle for a dedicated writer thread so writes never wait behind
+                // the 50 ms read timeout.
+                let write_port = match read_port.try_clone() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = open_tx.send(Err(TransportError::OpenFailed(e.to_string())));
+                        emit(&on_state, TransportEvent::Error(TransportError::OpenFailed(e.to_string())));
+                        return;
+                    }
+                };
+                let writer = thread::Builder::new()
+                    .name(format!("spp-wr-{port_name}"))
+                    .spawn({
+                        let stop = stop.clone();
+                        let on_state = on_state.clone();
+                        move || spp_writer_loop(write_port, write_rx, estop_rx, stop, on_state)
+                    })
+                    .ok();
                 let _ = open_tx.send(Ok(()));
-                on_state(TransportEvent::Connected);
+                emit(&on_state, TransportEvent::Connected);
                 let mut buf = [0u8; 1024];
                 loop {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    while let Ok(chunk) = write_rx.try_recv() {
-                        if let Err(e) = port.write_all(&chunk) {
-                            on_state(TransportEvent::Error(TransportError::WriteFailed(e.to_string())));
-                            on_state(TransportEvent::Disconnected);
-                            return;
-                        }
-                    }
-                    match port.read(&mut buf) {
+                    match read_port.read(&mut buf) {
                         Ok(0) => {}
                         Ok(n) => on_data(&buf[..n]),
                         Err(e) if is_timeout(&e) => {}
                         Err(e) => {
-                            on_state(TransportEvent::Error(TransportError::PortLost(e.to_string())));
+                            emit(&on_state, TransportEvent::Error(TransportError::PortLost(e.to_string())));
                             break;
                         }
                     }
                 }
-                on_state(TransportEvent::Disconnected);
+                stop.store(true, Ordering::SeqCst);
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
+                emit(&on_state, TransportEvent::Disconnected);
             })
             .map_err(|e| TransportError::OpenFailed(format!("spawn I/O thread: {e}")))?;
         self.join = Some(join);
@@ -272,6 +302,7 @@ impl BluetoothTransport for SppTransport {
     fn disconnect(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.write_tx = None;
+        self.estop_tx = None;
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -293,6 +324,17 @@ impl BluetoothTransport for SppTransport {
             .map_err(|_| TransportError::PortLost("I/O thread stopped".into()))
     }
 
+    fn send_estop(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        if !self.connected {
+            return Err(TransportError::NotConnected);
+        }
+        self.estop_tx
+            .as_ref()
+            .ok_or(TransportError::NotConnected)?
+            .send(bytes.to_vec())
+            .map_err(|_| TransportError::PortLost("writer thread stopped".into()))
+    }
+
     fn on_data(&mut self, cb: DataCb) {
         self.on_data = Some(cb);
     }
@@ -309,6 +351,52 @@ impl BluetoothTransport for SppTransport {
 impl Drop for SppTransport {
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+/// Emit one state event through the shared callback.
+fn emit(on_state: &Arc<Mutex<StateCb>>, ev: TransportEvent) {
+    if let Ok(mut cb) = on_state.lock() {
+        cb(ev);
+    }
+}
+
+/// Dedicated SPP writer thread: estop frames jump the queue and are flushed at once, while the
+/// normal queue is drained with a short wait so shutdown stays responsive. Writing here never
+/// blocks the reader thread.
+fn spp_writer_loop(
+    mut port: Box<dyn serialport::SerialPort>,
+    write_rx: mpsc::Receiver<Vec<u8>>,
+    estop_rx: mpsc::Receiver<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    on_state: Arc<Mutex<StateCb>>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        // Highest priority: the estop reaches the wire ahead of any queued frame.
+        if let Ok(frame) = estop_rx.try_recv() {
+            if let Err(e) = port.write_all(&frame) {
+                emit(&on_state, TransportEvent::Error(TransportError::WriteFailed(e.to_string())));
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            if let Err(e) = port.flush() {
+                emit(&on_state, TransportEvent::Error(TransportError::WriteFailed(e.to_string())));
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            continue;
+        }
+        match write_rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(chunk) => {
+                if let Err(e) = port.write_all(&chunk) {
+                    emit(&on_state, TransportEvent::Error(TransportError::WriteFailed(e.to_string())));
+                    stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
