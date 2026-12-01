@@ -775,7 +775,7 @@ mod tests {
       "servos": [
         { "id": 0, "name": "铲斗", "unit": "deg", "request_deg": { "min": 0.0, "max": 270.0 }, "soft_limit_deg": { "min": 60.0, "max": 210.0 }, "home_deg": 135.0, "max_duration_ms": 5000 }
       ],
-      "chassis": { "kind": "diff", "modes": [0, 1, 2], "max_distance_mm": 2000.0, "max_turn_deg": 360.0, "max_strafe_mm": 0.0, "speed_mmps": { "min": 50.0, "max": 400.0 }, "max_speed_mmps": 400.0 },
+      "chassis": { "kind": "diff", "modes": [0, 1, 2], "max_distance_mm": 2000.0, "max_turn_deg": 360.0, "max_strafe_mm": 0.0, "speed_mmps": { "min": 30.0, "max": 400.0 }, "max_speed_mmps": 400.0 },
       "params": {
         "shared": ["LIFT_POS_KP", "LIFT_POS_KI", "LIFT_POS_KD", "LIFT_SPD_KP", "LIFT_SPD_KI", "LIFT_SPD_KD", "HEADING_KP", "CHASSIS_V_MAX", "CHASSIS_ACC", "WHEEL_DIA_MM", "ENC_CPR", "FB_GUARD_EN"],
         "per_unit_calib": ["INV_MASK", "WHEEL_MAP_ID", "BUCKET_ZERO"]

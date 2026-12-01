@@ -188,6 +188,15 @@ WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_met
 并不存在 400 这个约束（板级上限才是 1000），±400 是上位机主动收紧的安全侧包络，属有意为之，
 不是机型能力上限。
 
+**底盘最小速度：`50 → 30`**（同为固件常量）。固件有最小速度下限且**同样是静默钳位**
+（回 `result=0`）：`CMOTION_MIN_V = 30.0f` mm/s（`chassis_motion.c:17`，注释"低于此速度不启动,
+防死区里打转"，用于 `ChassisMotion_MoveStraight` 入口与速度规划）。profile 的 `min: 50`
+方向对、数值不对；**改成 0 反而更糟** —— 固件仍会把 <30 抬到 30 并回 `result=0`，于是
+"UI 显示 0、真机跑 30"，正是要消掉的错配。已设 **30** 对齐常量。
+
+**尚未对齐的一处（记为残余项，见 §7 #8）**：`0x34` 的 `speed` 字段**量纲随 `mode` 变**，而
+Profile 只有一组 `speed_mmps` 套到全部模式。
+
 ---
 
 ## 6. 验收证据
@@ -259,6 +268,16 @@ transport 14 + `sim_firmware` 9、bt-debugd（含 golden/AC）若干。
    其它 → **`4 (State)`**，即越软限位是 `1` 而非 `1 Range`。
 7. **单轮 ±400 是上位机主动收紧的包络**（§5.5 末条）：固件 `0x32` 只受板级 ±1000 约束，±400 为
    有意的安全侧设计，不是机型能力上限；底盘侧已按固件常量收到 400。
+8. **`0x34` 的 `speed` 量纲随 `mode` 变，Profile 尚未区分**（`car` 发现）：`port_on_chassis_move`
+   把 `speed` 原样传给固件 —— `mode 1`（直行）走 `ChassisMotion_MoveStraight`，单位 **mm/s**
+   （下限 30 / 上限 400）；`mode 2`（原地转）走 `ChassisMotion_Turn`，第二个参数是 **角速度
+   deg/s**（下限 5 / 上限 90，`CHASSIS_W_MAX_DPS`，`app_config.h:250`）。而 Profile 只有一组
+   `speed_mmps` 被两种模式共用 ⇒ mode 2 发 400 会被固件静默钳到 90，UI 的 "mm/s" 标签也会误导。
+   修法是给 Profile 加一组按模式的角速度区间（`{min: 5.0, max: 90.0}` deg/s）并在 UI 按 mode
+   切换单位 —— 属 schema + 前端改动，**本次未做**，待确认后实施。
+   **协议侧**：`docs/protocol-v1.3.md` 的 `0x34` 行只写了字段序与 mode 语义，**未规定 `speed`
+   的单位**，故固件的"随 mode 变"不违反协议 —— 这条适合列为**将来的协议修订项**
+   （协议是冻结文档，本次未改）。
 
 ---
 
