@@ -5,6 +5,7 @@ import { useDevice } from './stores/device'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import Toasts from './components/Toasts.vue'
 import { fmtTime } from './utils/params'
+import { CAP_ESTOP } from './types/protocol'
 
 const dev = useDevice()
 const nav = routes.filter((r) => r.name)
@@ -27,8 +28,62 @@ const versionHint = computed(() => {
 
 const recent = computed(() => dev.events.slice(0, 7))
 
-onMounted(() => dev.start())
-onBeforeUnmount(() => dev.stop())
+/* ── v1.3 top bar ─────────────────────────────────────────────────────────────────────── */
+
+/** ESTOP is offered only when the HELLO-negotiated caps carry CAP_ESTOP (rule 1). */
+const estopSupported = computed(() => dev.v13Ready && dev.capsHas(CAP_ESTOP))
+/** Disabled-but-visible on v1.2 / malformed tail (contract rule 6). */
+const estopDisabledHint = computed(() => (dev.capsFallback ? '当前固件不支持（v1.2 兼容模式）' : '当前固件不支持'))
+
+const linkLabel = computed(() => {
+  if (dev.linkName) return dev.linkName
+  switch (dev.linkType) {
+    case 'ble':
+      return 'BLE'
+    case 'serial':
+      return '串口'
+    case 'mock':
+      return '模拟'
+    default:
+      return '—'
+  }
+})
+
+const capsBanner = computed(() => {
+  if (dev.capsWarning) return dev.capsWarning
+  if (dev.caps > 0 && !dev.deviceModel) return '未知机型：动作范围已按保守默认限幅（开环 ≤ 20%、速度 ≤ 200 mm/s）'
+  return null
+})
+
+/** All action buttons blur after click so a stray Space never re-fires them. */
+function blurActive() {
+  const el = document.activeElement as HTMLElement | null
+  if (el && el !== document.body) el.blur()
+}
+
+function doEstop() {
+  if (!estopSupported.value) return
+  void dev.estopSend()
+  blurActive()
+}
+
+/** Esc triggers ESTOP; bound in the capture phase so nothing eats the key first. */
+function onKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (!estopSupported.value) return
+  e.preventDefault()
+  e.stopPropagation()
+  doEstop()
+}
+
+onMounted(() => {
+  dev.start()
+  window.addEventListener('keydown', onKeydown, true)
+})
+onBeforeUnmount(() => {
+  dev.stop()
+  window.removeEventListener('keydown', onKeydown, true)
+})
 
 function quickDiff() {
   void dev.diffNow()
@@ -51,10 +106,29 @@ function quickDiff() {
         <span class="dot" /> {{ dev.connected ? '链路已连接' : dev.wsOpen ? '等待设备' : '后端未连接' }}
       </span>
       <span class="model">{{ dev.table?.model ?? '—' }}<template v-if="dev.table?.businessType"> · {{ dev.table.businessType }}</template></span>
+      <span class="linkchip" :class="dev.linkType ?? 'off'" title="链路类型（来自 link 事件，直接显示）">{{ linkLabel }}</span>
       <span class="badge" :class="dev.state">{{ dev.stateWithReason }}</span>
       <span v-if="!dev.connected" class="hint">在「设置 → 链路」连接模拟设备或串口</span>
 
       <div class="spacer" />
+
+      <div class="latency" title="纯 PING RTT 与三段动作延迟（sent→ack→motion）">
+        <span class="seg"><em>RTT</em><b class="mono">{{ dev.latency.pingRttMs ?? '—' }}</b></span>
+        <span class="seg"><em>发→ACK</em><b class="mono">{{ dev.latency.sentToAckMs ?? '—' }}</b></span>
+        <span class="seg"><em>ACK→动</em><b class="mono">{{ dev.latency.ackToMotionMs ?? '—' }}</b></span>
+        <span class="seg"><em>发→动</em><b class="mono">{{ dev.latency.sentToMotionMs ?? '—' }}</b></span>
+        <span class="unit">ms</span>
+      </div>
+
+      <button
+        class="estop"
+        :class="{ armed: estopSupported, off: !estopSupported }"
+        :disabled="!estopSupported"
+        :title="estopSupported ? '急停（Esc）' : estopDisabledHint"
+        @click="doEstop"
+      >
+        <span class="glyph">■</span> 急停
+      </button>
 
       <button class="icon-btn" title="连接与设备详情" @click="showDetail = !showDetail">详情</button>
       <button class="icon-btn" title="切换深浅主题" @click="dev.toggleTheme">{{ dev.theme === 'dark' ? '☀' : '☾' }}</button>
@@ -70,6 +144,21 @@ function quickDiff() {
       </div>
       <router-link to="/settings" class="icon-btn">设置</router-link>
     </header>
+
+    <div v-if="dev.estop || capsBanner" class="alertbar" :class="{ danger: !!dev.estop }">
+      <template v-if="dev.estop">
+        <span class="tag">急停</span>
+        <span class="txt">
+          {{ dev.estop.source === 'host' ? '上位机触发' : '设备本地触发' }} · {{ dev.estop.reasonLabel }}
+          <span class="mono">(0x{{ dev.estop.reason.toString(16).padStart(2, '0') }})</span>
+        </span>
+        <button class="ab-close" @click="dev.dismissEstop()">知道了</button>
+      </template>
+      <template v-else>
+        <span class="tag warn">提示</span>
+        <span class="txt">{{ capsBanner }}</span>
+      </template>
+    </div>
 
     <aside class="side">
       <router-link v-for="r in nav" :key="r.path" :to="r.path" class="nav">
@@ -160,10 +249,16 @@ function quickDiff() {
 
 <style scoped>
 .shell {
-  display: grid; grid-template-rows: 60px 1fr; grid-template-columns: 196px minmax(0, 1fr) 320px;
+  display: grid; grid-template-rows: 60px auto 1fr; grid-template-columns: 196px minmax(0, 1fr) 320px;
   height: 100vh; background: var(--bg); color: var(--tx);
 }
-.top { grid-column: 1 / -1; display: flex; align-items: center; gap: 14px; padding: 0 20px; border-bottom: 1px solid var(--bd); background: var(--panel); }
+.top { grid-column: 1 / -1; grid-row: 1; display: flex; align-items: center; gap: 14px; padding: 0 20px; border-bottom: 1px solid var(--bd); background: var(--panel); }
+.alertbar { grid-column: 1 / -1; grid-row: 2; display: flex; align-items: center; gap: 10px; padding: 7px 20px; background: var(--ac-tint); color: var(--ac-tx); border-bottom: 1px solid var(--bd); font-size: 12px; }
+.alertbar.danger { background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--err-tx); }
+.alertbar .tag { font-weight: 700; padding: 2px 8px; border-radius: 6px; background: color-mix(in srgb, currentColor 16%, transparent); }
+.alertbar .tag.warn { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn-tx); }
+.alertbar .txt { flex: 1; }
+.ab-close { border: 1px solid currentColor; background: transparent; color: inherit; border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 196px; }
 .logo { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, var(--ac), var(--ac-h)); box-shadow: inset 0 0 0 1px rgba(255,255,255,.4); }
 .brand strong { display: block; font-size: 14px; letter-spacing: .2px; }
@@ -180,13 +275,25 @@ function quickDiff() {
 .badge.disconnected { background: var(--panel2); color: var(--tx3); }
 .hint { font-size: 11px; color: var(--tx3); }
 .spacer { flex: 1; }
+.linkchip { font-size: 11px; padding: 3px 8px; border-radius: 6px; background: var(--panel2); color: var(--tx2); border: 1px solid var(--bd); }
+.linkchip.ble { background: var(--ac-tint); color: var(--ac-tx); }
+.linkchip.serial { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok-tx); }
+.latency { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--tx3); }
+.latency .seg { display: inline-flex; flex-direction: column; align-items: center; line-height: 1.15; }
+.latency .seg em { font-style: normal; font-size: 9px; color: var(--tx3); }
+.latency .seg b { font-size: 12px; color: var(--tx); }
+.latency .unit { color: var(--tx3); }
+.estop { display: inline-flex; align-items: center; gap: 6px; border: 1px solid color-mix(in srgb, var(--err) 40%, transparent); background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--err-tx); font-weight: 650; border-radius: 8px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+.estop.armed:hover { background: color-mix(in srgb, var(--err) 24%, transparent); }
+.estop.off { opacity: .5; cursor: not-allowed; }
+.estop .glyph { font-size: 11px; }
 .icon-btn { border: 1px solid transparent; background: transparent; color: var(--tx2); padding: 5px 9px; border-radius: 7px; font-size: 13px; cursor: pointer; text-decoration: none; }
 .icon-btn:hover { background: var(--panel2); border-color: var(--bd); }
 .accents { display: flex; gap: 5px; }
 .accent { width: 15px; height: 15px; border-radius: 50%; border: 2px solid var(--panel); box-shadow: 0 0 0 1px var(--bd2); cursor: pointer; padding: 0; }
 .accent.cyan { background: #5cc8d6; } .accent.mint { background: #6fd1b8; } .accent.mist { background: #7fb3e0; }
 .accent.on { box-shadow: 0 0 0 2px var(--ac); }
-.side { border-right: 1px solid var(--bd); background: var(--panel); padding: 14px 12px; display: flex; flex-direction: column; gap: 3px; }
+.side { grid-row: 3; grid-column: 1; border-right: 1px solid var(--bd); background: var(--panel); padding: 14px 12px; display: flex; flex-direction: column; gap: 3px; }
 .nav { padding: 9px 12px; border-radius: 8px; color: var(--tx2); text-decoration: none; font-size: 13px; }
 .nav:hover { background: var(--panel2); }
 .nav.router-link-active { background: var(--ac-tint); color: var(--ac-tx); font-weight: 600; }
@@ -194,8 +301,8 @@ function quickDiff() {
 .ver { font-family: var(--mono); }
 .ws { margin-top: 3px; }
 .ws.on { color: var(--ok-tx); }
-.main { overflow: auto; padding: 22px 24px; }
-.rail { border-left: 1px solid var(--bd); background: var(--panel); padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow: auto; }
+.main { grid-row: 3; grid-column: 2; overflow: auto; padding: 22px 24px; }
+.rail { grid-row: 3; grid-column: 3; border-left: 1px solid var(--bd); background: var(--panel); padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow: auto; }
 .card { border: 1px solid var(--bd); border-radius: var(--radius); background: var(--panel); box-shadow: var(--sh); }
 .card-h { display: flex; justify-content: space-between; align-items: center; padding: 10px 13px; border-bottom: 1px solid var(--bd); font-size: 12px; font-weight: 650; color: var(--tx2); background: var(--panel2); border-radius: var(--radius) var(--radius) 0 0; }
 .mini { font-size: 11px; color: var(--tx3); font-weight: 400; }

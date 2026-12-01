@@ -1,0 +1,544 @@
+<script setup lang="ts">
+/**
+ * Capability-driven workbench (v1.3).
+ *
+ * Everything rendered here is derived from `hello.profile` (`ProfileView`, a camelCase mirror
+ * of `pdef::ActiveProfile`) and the `telemetry_meta` event: labels, units, channels, actuator
+ * types and safety preconditions. There is deliberately no model name (e.g.
+ * `example_car_warman39`) hard-coded anywhere.
+ */
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useDevice } from '../stores/device'
+import LiveChart from '../components/LiveChart.vue'
+import {
+  CAP_CHASSIS_DIFF,
+  CAP_CHASSIS_MECANUM,
+  CAP_ESTOP,
+  CAP_IMU_GYRO,
+  CAP_LIFT_AXIS,
+  CAP_MOTOR_CTRL,
+  CAP_SERVO_CTRL,
+} from '../types/protocol'
+
+const dev = useDevice()
+
+const CAP_LABEL: { bit: number; name: string }[] = [
+  { bit: CAP_ESTOP, name: 'CAP_ESTOP' },
+  { bit: CAP_MOTOR_CTRL, name: 'CAP_MOTOR_CTRL' },
+  { bit: CAP_SERVO_CTRL, name: 'CAP_SERVO_CTRL' },
+  { bit: CAP_CHASSIS_DIFF, name: 'CAP_CHASSIS_DIFF' },
+  { bit: CAP_CHASSIS_MECANUM, name: 'CAP_CHASSIS_MECANUM' },
+  { bit: CAP_IMU_GYRO, name: 'CAP_IMU_GYRO' },
+  { bit: CAP_LIFT_AXIS, name: 'CAP_LIFT_AXIS' },
+]
+
+const profile = computed(() => dev.profile)
+const capsChips = computed(() => CAP_LABEL.filter((c) => dev.capsHas(c.bit)).map((c) => c.name))
+
+/* ── telemetry channels: Profile > sealed table > telemetry_meta event ────────────────── */
+
+interface ChanField {
+  key: string
+  label: string
+  unit: string
+  displayUnit: string | null
+  kind: string | null
+}
+interface ChanView {
+  ch: number
+  label: string
+  fields: ChanField[]
+}
+
+const channels = computed<ChanView[]>(() => {
+  const prof = profile.value?.telemetryChannels ?? []
+  if (prof.length) {
+    return prof.map((c) => ({
+      ch: c.ch,
+      label: c.label || c.name,
+      fields: c.fields.map((f) => ({ key: f.key, label: f.label || f.key, unit: f.unit, displayUnit: f.displayUnit ?? null, kind: f.kind })),
+    }))
+  }
+  const meta = dev.telemetryMetaV13
+  if (meta.length) {
+    return meta.map((c) => ({
+      ch: c.ch,
+      label: c.name,
+      fields: c.series.map((s) => ({ key: s.id, label: s.name, unit: s.unit, displayUnit: s.displayUnit ?? null, kind: s.kind ?? null })),
+    }))
+  }
+  return dev.telemetryMeta.map((c) => ({
+    ch: c.ch,
+    label: c.name,
+    fields: c.series.map((s) => ({ key: s.id, label: s.name, unit: s.unit, displayUnit: null, kind: null })),
+  }))
+})
+
+const activeCh = ref<number | null>(null)
+watch(
+  channels,
+  (list) => {
+    if (!list.length) {
+      activeCh.value = null
+      return
+    }
+    if (activeCh.value == null || !list.some((c) => c.ch === activeCh.value)) activeCh.value = list[0].ch
+  },
+  { immediate: true },
+)
+
+const channelBusy = ref(false)
+async function toggleChannel(ch: number) {
+  const list = channels.value.map((c) => c.ch)
+  const next = list.includes(ch) ? list.filter((x) => x !== ch) : [...list, ch]
+  channelBusy.value = true
+  try {
+    await dev.subscribeTelemetry(next)
+  } finally {
+    channelBusy.value = false
+  }
+}
+
+/* ── single-motor closed loop (error computed front-end: setpoint − measured) ─────────── */
+
+const motors = computed(() => profile.value?.motors ?? [])
+const activeMotorIdx = ref(0)
+watch(
+  motors,
+  (list) => {
+    if (activeMotorIdx.value >= list.length) activeMotorIdx.value = 0
+  },
+  { immediate: true },
+)
+const activeMotor = computed(() => motors.value[activeMotorIdx.value] ?? null)
+
+/** The channel that carries a setpoint/measured pair — found by field kind, not by name. */
+const loopChannel = computed<ChanView | null>(() => {
+  for (const c of channels.value) {
+    const hasSp = c.fields.some((f) => f.kind === 'setpoint')
+    const hasMe = c.fields.some((f) => f.kind === 'measured')
+    if (hasSp && hasMe) return c
+  }
+  return null
+})
+
+const loopIds = computed<string[]>(() => {
+  const c = loopChannel.value
+  if (!c) return []
+  const sp = c.fields.find((f) => f.kind === 'setpoint')
+  const me = c.fields.find((f) => f.kind === 'measured')
+  if (!sp || !me) return []
+  return [sp.key, me.key, `${me.key}.err`]
+})
+const loopSp = computed(() => loopChannel.value?.fields.find((f) => f.kind === 'setpoint') ?? null)
+const loopMe = computed(() => loopChannel.value?.fields.find((f) => f.kind === 'measured') ?? null)
+
+function lastOf(id: string | null): string {
+  if (!id) return '—'
+  const s = dev.series[id]
+  if (!s || !s.v.length) return '—'
+  const v = s.v[s.v.length - 1]
+  return Number.isInteger(v) ? String(v) : v.toFixed(2)
+}
+
+/* ── chassis panel (mode buttons; displayUnit mm <-> cm) ──────────────────────────────── */
+
+const chassisSupported = computed(() => dev.capsAllow(0x34))
+const chassisProfile = computed(() => profile.value?.chassis ?? null)
+const chassisModes = computed(() => chassisProfile.value?.modes ?? [])
+const chassisKind = computed(() => chassisProfile.value?.kind ?? '—')
+
+/** Chassis distance display unit, taken from the profile telemetry meta (never guessed). */
+const distUnit = computed(() => {
+  for (const c of channels.value) {
+    for (const f of c.fields) {
+      if (f.displayUnit && (f.unit === 'mm' || f.unit === 'cm')) return f.displayUnit
+    }
+  }
+  return 'mm'
+})
+const distToWire = (v: number) => (distUnit.value === 'cm' ? v * 10 : v)
+
+const chassis = reactive({ value: 200, speed: 100, timeoutMs: 1000 })
+/** Chassis buttons are mutually exclusive and stay greyed until the previous action acked. */
+const chassisPending = ref(false)
+const chassisLock = computed(() => !chassisSupported.value || !dev.connected || chassisPending.value)
+const chassisModeEnabled = (mode: number) => (mode === 0 ? true : chassisModes.value.includes(mode))
+
+const maxSpeed = computed(() => chassisProfile.value?.maxSpeedMmps ?? 0)
+
+async function chassisMove(mode: number) {
+  if (chassisLock.value || !chassisModeEnabled(mode)) return
+  chassisPending.value = true
+  try {
+    await dev.chassisMove({ mode, value: distToWire(chassis.value), speed: chassis.speed, timeoutMs: chassis.timeoutMs })
+  } finally {
+    chassisPending.value = false
+  }
+}
+
+/** Action buttons blur after click so a stray Space never re-fires them. */
+function onChassis(mode: number, ev: MouseEvent) {
+  void chassisMove(mode)
+  ;(ev.currentTarget as HTMLElement | null)?.blur()
+}
+function onReportRate(ev: MouseEvent) {
+  void dev.setRate(rateHz.value)
+  ;(ev.currentTarget as HTMLElement | null)?.blur()
+}
+
+const noGyro = computed(() => dev.v13Ready && !dev.capsHas(CAP_IMU_GYRO))
+
+/* ── report rate (existing CMD_REPORT_RATE path) ──────────────────────────────────────── */
+
+const rateHz = ref(dev.reportHz || 20)
+watch(
+  () => dev.reportHz,
+  (hz) => {
+    if (hz) rateHz.value = hz
+  },
+)
+
+/* ── UID profile cross-machine: shared only, per-unit calib skipped ───────────────────── */
+
+const sharedSel = reactive<Record<string, boolean>>({})
+const calibSel = reactive<Record<string, boolean>>({})
+watch(
+  () => profile.value?.params,
+  (p) => {
+    for (const id of p?.shared ?? []) if (sharedSel[id] === undefined) sharedSel[id] = true
+    for (const id of p?.perUnitCalib ?? []) if (calibSel[id] === undefined) calibSel[id] = false
+  },
+  { immediate: true, deep: true },
+)
+
+const sharedIds = computed(() => profile.value?.params?.shared ?? [])
+const calibIds = computed(() => profile.value?.params?.perUnitCalib ?? [])
+const profileBusy = ref(false)
+
+async function applyShared() {
+  const ids = sharedIds.value.filter((id) => sharedSel[id] !== false)
+  const values: Record<string, number> = {}
+  for (const id of ids) {
+    const v = dev.values[id]
+    if (v != null) values[id] = v
+  }
+  if (!Object.keys(values).length) {
+    dev.toast('info', '没有可下发的共享参数', '请先「读取全部参数」或改选其它项')
+    return
+  }
+  profileBusy.value = true
+  try {
+    await dev.writeGroup('profile-shared', values)
+  } finally {
+    profileBusy.value = false
+  }
+}
+
+/* ── AutoTuner (profile.autotune) ─────────────────────────────────────────────────────── */
+
+const autotune = computed(() => profile.value?.autotune ?? null)
+const autotuneEnabled = computed(() => !!autotune.value?.enabled)
+const actuator = computed(() => autotune.value?.actuator ?? 'chassis')
+
+function actuatorName(a: string): string {
+  if (a === 'chassis') return '底盘'
+  if (a === 'lift') return '升降'
+  return a
+}
+
+/** Safety confirmation wording is chosen by actuator type (contract rule 8). */
+function confirmLines(a: string): { label: string; value: string }[] {
+  if (a === 'lift') {
+    return [
+      { label: '升降整定前置', value: '已回零，且位于行程中部出发' },
+      { label: '空间检查', value: '上下无障碍物（软限位保护生效）' },
+    ]
+  }
+  return [{ label: '底盘整定前置', value: '车轮离地（整车悬空）' }]
+}
+
+const autotuneRunning = computed(() => ['starting', 'running', 'tuning'].includes(dev.autotune.phase))
+const autotuneDone = computed(() => dev.autotune.phase === 'done')
+
+async function startAutotune() {
+  const a = actuator.value
+  const confirm = a === 'lift' ? { homed: true, startMidTravel: true } : { wheelsOffGround: true }
+  const ok = await dev.askConfirm({
+    title: `启动自整定 · ${actuatorName(a)}`,
+    lines: [...confirmLines(a), { label: '风控', value: '超调超过阈值或反馈中断将立即急停并回滚本轮参数' }],
+    okText: '确认安全，开始整定',
+    danger: true,
+  })
+  if (!ok) return
+  await dev.autotuneStart({ actuator: a, motorId: autotune.value?.motorId ?? 0, confirm })
+}
+
+const saveToFlash = ref(false)
+async function commitAutotune() {
+  const ok = await dev.askConfirm({
+    title: saveToFlash.value ? '应用并保存到 Flash' : '应用整定结果（仅 RAM）',
+    lines: saveToFlash.value
+      ? [{ label: '范围', value: '写入设备 RAM 并执行 CMD_SAVE 持久化到 Flash' }]
+      : [{ label: '范围', value: '仅写入设备 RAM，掉电丢失' }],
+    okText: saveToFlash.value ? '保存到 Flash' : '仅写 RAM',
+    danger: false,
+  })
+  if (!ok) return
+  await dev.autotuneCommit(saveToFlash.value)
+}
+
+onMounted(() => {
+  if (!dev.profile && dev.connected) void dev.loadProfile()
+})
+</script>
+
+<template>
+  <div class="page">
+    <header class="page-h">
+      <div>
+        <h1>工作台</h1>
+        <p>按 <code>hello.profile</code> 与 <code>telemetry_meta</code> 动态生成：标签、单位、通道、执行器与安全前置条件全部来自设备协商，接入新机型不需改代码。</p>
+      </div>
+      <button class="btn" :disabled="!dev.connected" @click="dev.loadProfile()">刷新 Profile</button>
+    </header>
+
+    <div v-if="dev.capsFallback" class="banner warn">
+      当前为 v1.2 兼容模式（HELLO 尾部缺失/异常）：动作工作台不可用。急停按钮保持可见但置灰。
+    </div>
+
+    <!-- Profile -->
+    <section class="panel">
+      <header class="ph">
+        <h3>Profile</h3>
+        <span class="mini">profileVersion {{ profile?.profileVersion ?? '—' }} · protoVer v{{ profile?.protoVer ?? dev.status?.hello?.protoVer ?? '—' }}</span>
+      </header>
+      <div class="body">
+        <dl class="kv">
+          <dt>显示名</dt><dd>{{ profile?.displayName || '—' }}</dd>
+          <dt>机型</dt><dd class="mono">{{ profile?.deviceModel || dev.deviceModel || '—' }}</dd>
+          <dt>业务类型</dt><dd>{{ profile?.businessTypes?.join('、') || '—' }}</dd>
+          <dt>动作超时</dt><dd class="mono">{{ profile?.actionTimeoutMs ?? '—' }} ms</dd>
+          <dt>运动阈值</dt><dd class="mono">{{ profile?.telemMotionThreshold ?? '—' }}</dd>
+        </dl>
+        <div class="caps">
+          <span class="mini">能力位 caps = 0x{{ (dev.caps >>> 0).toString(16).padStart(8, '0') }}</span>
+          <span v-for="c in capsChips" :key="c" class="capchip">{{ c }}</span>
+          <span v-if="!capsChips.length" class="mini">无（v1.2 兼容）</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Telemetry channels -->
+    <section class="panel">
+      <header class="ph">
+        <h3>遥测通道</h3>
+        <span class="mini">字段顺序即线上 f32 顺序（不得重排）</span>
+      </header>
+      <div class="body">
+        <div v-if="channels.length" class="chgrid">
+          <article v-for="c in channels" :key="c.ch" class="chan" :class="{ on: c.ch === activeCh }" @click="activeCh = c.ch">
+            <header class="ch-h">
+              <b>ch 0x{{ c.ch.toString(16).padStart(2, '0') }}</b>
+              <span>{{ c.label }}</span>
+              <button class="mini-btn" :disabled="channelBusy" @click.stop="toggleChannel(c.ch)">订阅</button>
+            </header>
+            <ul class="fields">
+              <li v-for="f in c.fields" :key="f.key">
+                <span class="mono">{{ f.key }}</span>
+                <span class="fn">{{ f.label }}<em v-if="f.kind"> · {{ f.kind }}</em></span>
+                <span class="fu">{{ f.displayUnit || f.unit }}</span>
+              </li>
+            </ul>
+          </article>
+        </div>
+        <p v-else class="empty">设备尚未上报 telemetry_meta，且 Profile 未定义遥测通道。</p>
+      </div>
+    </section>
+
+    <!-- Single-motor closed loop -->
+    <section class="panel">
+      <header class="ph">
+        <h3>单电机闭环</h3>
+        <div v-if="motors.length > 1" class="motor-pick">
+          <button v-for="(m, i) in motors" :key="m.id" class="chip" :class="{ on: i === activeMotorIdx }" @click="activeMotorIdx = i">
+            {{ m.name || `电机 ${m.id}` }}
+          </button>
+        </div>
+        <span v-else-if="activeMotor" class="mini">{{ activeMotor.name }} · {{ activeMotor.kind }} · {{ activeMotor.unit }}</span>
+      </header>
+      <div class="body">
+        <template v-if="loopIds.length">
+          <div class="readouts">
+            <div class="ro"><span class="k">目标 ({{ loopSp?.label }})</span><strong class="mono">{{ lastOf(loopSp?.key ?? null) }}</strong></div>
+            <div class="ro"><span class="k">实际 ({{ loopMe?.label }})</span><strong class="mono">{{ lastOf(loopMe?.key ?? null) }}</strong></div>
+            <div class="ro"><span class="k">误差（前端计算）</span><strong class="mono err">{{ lastOf(loopMe?.key ? `${loopMe.key}.err` : null) }}</strong></div>
+          </div>
+          <LiveChart :ids="loopIds" :max="3" :height="260" title="闭环波形（误差 = setpoint − measured，由前端计算）" />
+        </template>
+        <p v-else class="empty">Profile / telemetry_meta 未给出 setpoint + measured 字段对，无法绘制闭环误差。</p>
+      </div>
+    </section>
+
+    <!-- Chassis -->
+    <section class="panel">
+      <header class="ph">
+        <h3>整车</h3>
+        <span class="mini">底盘类型 {{ chassisKind }} · 距离显示单位 {{ distUnit }} · 按钮互斥且未应答前置灰</span>
+      </header>
+      <div class="body">
+        <p v-if="noGyro" class="notice">无陀螺仪（未协商到 CAP_IMU_GYRO）：航向为编码器推算，转向随时间累积误差。</p>
+        <p v-if="!chassisSupported" class="notice">未协商到底盘能力位（CAP_CHASSIS_DIFF / CAP_CHASSIS_MECANUM），底盘按钮不可用。</p>
+        <div class="chassis-form">
+          <label>距离 <input class="num" type="number" step="10" v-model.number="chassis.value" /> {{ distUnit }}</label>
+          <label>速度 <input class="num" type="number" step="10" v-model.number="chassis.speed" /> mm/s<template v-if="maxSpeed">（≤ {{ maxSpeed }}）</template></label>
+          <label>超时 <input class="num" type="number" step="100" v-model.number="chassis.timeoutMs" /> ms</label>
+        </div>
+        <div class="chassis-btns">
+          <button class="btn danger" :disabled="chassisLock" @click="onChassis(0, $event)">停止</button>
+          <button class="btn" :disabled="chassisLock || !chassisModeEnabled(1)" @click="onChassis(1, $event)">前后 {{ chassis.value }}{{ distUnit }}</button>
+          <button class="btn" :disabled="chassisLock || !chassisModeEnabled(2)" @click="onChassis(2, $event)">原地转</button>
+          <button class="btn" :disabled="chassisLock || !chassisModeEnabled(3)" @click="onChassis(3, $event)">横移</button>
+          <span v-if="chassisPending" class="mini">发送中，等待应答…</span>
+        </div>
+        <p class="mini">线上统一 mm；显示单位 {{ distUnit }} 由 Profile 的 displayUnit 决定，下发前自动换算回 mm。</p>
+      </div>
+    </section>
+
+    <!-- Report rate -->
+    <section class="panel">
+      <header class="ph"><h3>上报频率</h3><span class="mini">复用既有 CMD_REPORT_RATE 请求</span></header>
+      <div class="body row">
+        <label>频率 <input class="num" type="number" min="1" max="100" step="1" v-model.number="rateHz" /> Hz</label>
+        <button class="btn" :disabled="!dev.connected" @click="onReportRate($event)">应用</button>
+        <span class="mini">当前 {{ dev.reportHz || '—' }} Hz</span>
+      </div>
+    </section>
+
+    <!-- UID profile cross-machine -->
+    <section class="panel">
+      <header class="ph"><h3>UID 档案跨机下发</h3><span class="mini">默认只勾选 params.shared；perUnitCalib 本车标定默认跳过</span></header>
+      <div class="body">
+        <div class="cols">
+          <div class="col">
+            <h4>共享调参（shared）</h4>
+            <label v-for="id in sharedIds" :key="id" class="chk">
+              <input type="checkbox" v-model="sharedSel[id]" /> <span class="mono">{{ id }}</span>
+            </label>
+            <p v-if="!sharedIds.length" class="mini">Profile 未列 shared 参数。</p>
+          </div>
+          <div class="col">
+            <h4>本车标定（perUnitCalib）· 默认跳过</h4>
+            <label v-for="id in calibIds" :key="id" class="chk muted">
+              <input type="checkbox" v-model="calibSel[id]" /> <span class="mono">{{ id }}</span>
+            </label>
+            <p v-if="!calibIds.length" class="mini">Profile 未列 perUnitCalib 参数。</p>
+          </div>
+        </div>
+        <footer class="ffoot">
+          <button class="btn primary" :disabled="!dev.connected || profileBusy || !sharedIds.length" @click="applyShared">
+            {{ profileBusy ? '下发中…' : '仅下发共享调参' }}
+          </button>
+          <span class="mini">本车标定项不会随档案下发，避免把另一台车的机械零偏带过来。</span>
+        </footer>
+      </div>
+    </section>
+
+    <!-- AutoTuner -->
+    <section class="panel">
+      <header class="ph"><h3>自整定 AutoTuner</h3><span class="mini">{{ autotuneEnabled ? '状态机 1 Hz 轮询' : 'Profile 未启用' }}</span></header>
+      <div class="body">
+        <template v-if="autotuneEnabled">
+          <div class="at-controls">
+            <span class="ro-inline">执行器 <b>{{ actuatorName(actuator) }}</b></span>
+            <span class="ro-inline">电机 id <b class="mono">{{ autotune?.motorId ?? '—' }}</b></span>
+            <button class="btn primary" :disabled="autotuneRunning" @click="startAutotune">开始整定</button>
+            <button class="btn danger" :disabled="!autotuneRunning" @click="dev.autotuneCancel()">取消（回滚本轮）</button>
+          </div>
+
+          <div class="at-progress">
+            <div class="ro"><span class="k">相位</span><strong>{{ dev.autotune.phase }}</strong></div>
+            <div class="ro"><span class="k">轮次</span><strong class="mono">{{ dev.autotune.round }}/{{ dev.autotune.maxRounds || autotune?.maxRounds || '—' }}</strong></div>
+            <div class="ro"><span class="k">超调</span><strong class="mono">{{ dev.autotune.lastOvershootPct ?? '—' }}%</strong></div>
+            <div class="ro">
+              <span class="k">拟合</span>
+              <strong class="mono">{{ dev.autotune.fitted ? `Kp ${dev.autotune.fitted.kp} Ki ${dev.autotune.fitted.ki} Kd ${dev.autotune.fitted.kd}` : '—' }}</strong>
+            </div>
+          </div>
+
+          <div class="at-commit" v-if="autotuneDone">
+            <label class="chk"><input type="checkbox" v-model="saveToFlash" /> 保存至 Flash（不勾选则只写 RAM）</label>
+            <button class="btn primary" @click="commitAutotune">应用整定结果</button>
+          </div>
+
+          <p class="mini">
+            安全前置：{{ confirmLines(actuator).map((l) => `${l.label}：${l.value}`).join('；') }}。
+            任一超调超过阈值（{{ autotune?.maxOvershootPct ?? 50 }}%）或反馈中断将立即急停并回滚。
+            循环参数：速度环 {{ autotune?.speedLoop?.kp || '—' }} / 位置环 {{ autotune?.positionLoop?.kp || '—' }}。
+          </p>
+        </template>
+        <p v-else class="empty">Profile 的 <code>autotune.enabled</code> 为 false，或当前机型不支持自整定。</p>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.page { display: flex; flex-direction: column; gap: 16px; }
+.page-h { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.page-h h1 { margin: 0; font-size: 20px; font-weight: 650; }
+.page-h p { margin: 4px 0 0; max-width: 820px; font-size: 12.5px; color: var(--tx3); line-height: 1.6; }
+.page-h code, .body code { font-family: var(--mono); font-size: 11.5px; }
+.banner { padding: 10px 14px; border-radius: var(--radius); font-size: 12.5px; border: 1px solid var(--bd); }
+.banner.warn { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn-tx); border-color: color-mix(in srgb, var(--warn) 40%, var(--bd)); }
+.panel { border: 1px solid var(--bd); border-radius: var(--radius); background: var(--panel); box-shadow: var(--sh); overflow: hidden; }
+.ph { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 14px; background: var(--panel2); border-bottom: 1px solid var(--bd); flex-wrap: wrap; }
+.ph h3 { margin: 0; font-size: 13px; font-weight: 650; }
+.mini { font-size: 11px; color: var(--tx3); }
+.body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.body.row { flex-direction: row; align-items: center; gap: 14px; flex-wrap: wrap; }
+.kv { display: grid; grid-template-columns: 90px 1fr; gap: 6px 12px; margin: 0; }
+.kv dt { color: var(--tx3); font-size: 12px; }
+.kv dd { margin: 0; color: var(--tx); font-size: 13px; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.caps { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.capchip { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: var(--ac-tint); color: var(--ac-tx); border: 1px solid var(--ac); }
+.chip { font-size: 11px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--bd2); background: var(--panel); color: var(--tx2); cursor: pointer; }
+.chip.on { background: var(--ac-tint); color: var(--ac-tx); border-color: var(--ac); }
+.chgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.chan { border: 1px solid var(--bd); border-radius: 10px; background: var(--panel2); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; cursor: pointer; }
+.chan.on { border-color: var(--ac); }
+.ch-h { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--tx2); }
+.ch-h b { font-family: var(--mono); color: var(--tx); }
+.mini-btn { margin-left: auto; font-size: 11px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--bd2); background: var(--panel); color: var(--ac-tx); cursor: pointer; }
+.fields { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.fields li { display: grid; grid-template-columns: 1fr 1.6fr auto; gap: 6px; font-size: 11.5px; color: var(--tx3); }
+.fn { color: var(--tx2); }
+.fn em { font-style: normal; color: var(--tx3); }
+.fu { color: var(--tx3); }
+.motor-pick { display: flex; gap: 6px; }
+.readouts, .at-progress { display: flex; gap: 12px; flex-wrap: wrap; }
+.ro { display: flex; flex-direction: column; gap: 2px; padding: 8px 12px; border: 1px solid var(--bd); border-radius: 9px; background: var(--panel2); min-width: 92px; }
+.ro .k { font-size: 11px; color: var(--tx3); }
+.ro strong { font-size: 16px; color: var(--tx); }
+.ro strong.err { color: var(--err-tx); }
+.notice { margin: 0; padding: 8px 12px; border-radius: 9px; background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn-tx); font-size: 12px; }
+.chassis-form { display: flex; gap: 14px; flex-wrap: wrap; }
+.chassis-form label, .row label, .at-controls { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--tx2); }
+.chassis-btns { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.num { width: 96px; padding: 5px 8px; border: 1px solid var(--bd2); border-radius: 7px; background: var(--panel); color: var(--tx); font-family: var(--mono); }
+.btn { padding: 6px 14px; border-radius: 8px; border: 1px solid var(--bd2); background: var(--panel); color: var(--tx2); cursor: pointer; font-size: 13px; }
+.btn:hover:not(:disabled) { border-color: var(--ac); color: var(--ac-tx); }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.btn.primary { background: var(--ac-tint); color: var(--ac-tx); border-color: var(--ac); }
+.btn.danger { background: color-mix(in srgb, var(--err) 12%, transparent); color: var(--err-tx); border-color: color-mix(in srgb, var(--err) 40%, var(--bd)); }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.col h4 { margin: 0 0 8px; font-size: 12px; color: var(--tx2); }
+.chk { display: flex; align-items: center; gap: 7px; font-size: 12px; padding: 3px 0; }
+.chk.muted { color: var(--tx3); }
+.ffoot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.empty { margin: 0; font-size: 12.5px; color: var(--tx3); }
+.ro-inline { font-size: 12px; color: var(--tx2); }
+.ro-inline b { color: var(--tx); }
+.at-controls, .at-commit { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+</style>
