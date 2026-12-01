@@ -1,0 +1,239 @@
+# 上位机平台化改造交付报告（v1.3 / `feat/platform-v13`）
+
+> 交付标签：**`visualizer-platform-ready`**
+> 基线：`feat/bt24-ble-link@b072cef` → 分支 `feat/platform-v13`
+> 固件侧金样出处（**逐字记录，勿改写**）：`source_tag = btdbg-sdk-ready`，
+> `source_sha = e15ab975c0c23856c386636ba815d5b37a028fae`（20 帧，见 `docs/v13_golden_frames.json`）
+> 字节层真相源：`docs/appendix-a-draft.md`（首行 marker
+> `> btdbg-proto: 0x0103; estop: 0x31; local_estop_reason: 0x08`）
+> WS 层真相源：`docs/ws_v13_contract.md`（Wave 1 冻结，Wave 3 经本报告记录的两次修正）
+
+---
+
+## 1. 结论
+
+平台化改造**已完成并通过全量门禁**：协议层 `0x31..0x34` 动作、HELLO 尾部能力位协商、
+配置驱动的 `ActiveProfile`、遥测通道优先级、双传输急停优先、AutoTuner 纯状态机，
+以及前端顶栏急停 / 三段延迟 / 舵机双模 / 能力驱动工作台，全部落地并接线。
+
+- 26 个提交（Wave 1 串行 7 + Wave 2 四路并行 11 + Wave 3 集成与修正 8），全部经 `--no-ff` 合入。
+- 全量门禁：`cargo test --workspace` 31 个测试目标全绿；`cargo test -p bt-debugd --test interop_golden`
+  12/12；`cargo clippy --workspace -- -D warnings` **0 warning**；`cd frontend && npm run build`
+  （含 `vue-tsc`）**0 error**。
+- **未验证项（必须人工完成，见 §7）**：真机 BLE 延迟实测、8 小时长稳、真机 v1.3 正向路径
+  （`caps > 0` 的实机动作）、硬件上的整定收敛。
+
+---
+
+## 2. 交付物一览
+
+### 2.1 后端
+
+| 位置 | 内容 |
+| :--- | :--- |
+| `backend/crates/protocol/src/lib.rs` | `0x31..0x34` 编解码、HELLO 尾部（caps/机型）解析与畸形尾部回退、caps 位图与 `caps_allow`/`required_caps`、动作类别谓词、遥测通道常量、reason 码、计数器 mod 2²⁴ |
+| `backend/crates/pdef/src/profile.rs` | `ActiveProfile` 全量结构 + `load_for`（缺文件/未封存/被篡改/机型名不安全 → 一律 `generic_v1_2`）、`validate`、`effective_limits` |
+| `config.sample/profiles/*.json` | `example_car_warman39.json`、`generic_v1_2.json`（均由 `bt-debugd seal` 以 BTDV 信封封存，见 §5.4） |
+| `config.sample/reason/generic.json` | 新增 reason 表回退（含 `0x08/0x10/0x11/0x12`） |
+| `backend/crates/gate/src/motion.rs` | `0x32..0x34` 限幅：Profile ∩ gate 取更严，未声明执行器/未接受 mode/无交集一律拒绝 |
+| `backend/crates/session/src/ops.rs` | 五个动作方法 + `telemetry_window` + 双速 PING 保活 + 三段延迟；限幅统一走 `gate::motion`（fail-closed） |
+| `backend/crates/session/src/autotune.rs` | `MotionTuner` 配置驱动状态机（FOPDT 拟合 + SIMC 整定、超调/反馈/软限位中止与回滚） |
+| `backend/crates/transport/src/{lib,ble}.rs` | SPP 读写线程拆分；SPP/BLE 急停最高优先级通道（插队 + 清空排队运动帧） |
+| `backend/bin/bt-debugd/src/{host,server,pipeline,session,configmap,v13}.rs` | Wave 3 集成：Profile 加载、动作路由、事件、保活、AutoTuner 运行、`v13.rs` 唯一视图构造点 |
+
+### 2.2 前端
+
+| 位置 | 内容 |
+| :--- | :--- |
+| `frontend/src/types/protocol.ts` | `ProfileView`/`ActionView`/`LatencyView`/`TelemetryMetaChannel` 等 v1.3 类型（camelCase，镜像 `ActiveProfile`） |
+| `frontend/src/stores/device.ts` | v1.3 状态与动作封装；`capsAllow(cmd)` 作为前端 `0x31..0x34` 唯一发送点 |
+| `frontend/src/App.vue` | 顶栏急停（不可用时可见但置灰）、纯 PING RTT + 三段延迟、`linkType`/`linkName`、未知机型保守限幅提示、急停红条 |
+| `frontend/src/views/ServoView.vue` | **单一舵机页双模**：有 `CAP_SERVO_CTRL` 走 `servo.ctrl`（30–50 ms Latest-Wins、`clampedDeg` 回写），否则回退 `servo.set`（`SERVO1..8_ANGLE`） |
+| `frontend/src/views/WorkbenchView.vue`（新） | 能力驱动工作台：Profile/遥测通道/单电机闭环（复用 `LiveChart.vue`）/整车/UID 档案/AutoTuner 面板；零机型硬编码 |
+| `docs/ADD_NEW_DEVICE.md`（新） | 新增机型「只加配置不改代码」的完整步骤 |
+
+---
+
+## 3. 关键设计决定（承接提示词与契约）
+
+1. **能力位门禁只有一个发送点**：`protocol::caps_allow` / `Session::supports()`；能力位**只来自 HELLO 协商**，
+   不来自 Profile、不来自 UI。`caps = 0`（v1.2 或畸形尾部）时 `0x31..0x34` 一律拒绝。
+2. **非幂等控制**：`0x32..0x34` 走 `RequestClass::Action` + `max_attempts = 1`，ACK 超时取
+   `profile.action_timeout_ms`；超时**只报不确定**（"可能已执行"），绝不自动重发。
+3. **ESTOP 幂等**：`0x31` 走最高优先级通道（传输层插队并清空排队运动帧），100 ms × 5 重发，
+   主机 actor 还会把**已排队但未开始**的命令后移，使急停不被它们挡住。
+4. **PING 双速保活**：空闲 2000 ms / 运动 400 ms，与动作 ACK 计时完全独立；纯 RTT 只用 PING。
+5. **限幅 fail-closed**：`Profile ∩ gate` 取更严；未知机型按保守上限（开环 ±20%、速度 ±200 mm/s）
+   **并仍与门禁取交集**；未声明执行器 / 未接受 mode / 无交集 → 拒绝（2002 / 3002），绝不原值放行。
+6. **v1.2 回退**：畸形/缺失 HELLO 尾部 → `caps = 0` + 告警，**绝不拒连**；
+   顶栏急停按钮保持可见但置灰（运行截图见 §6.3）。
+7. **遥测通道优先级**：`profile.telemetry_channels` > `config/telemetry/<蓝牙型号>.json`。
+8. **执行器安全前置条件**：底盘整定须确认"车轮离地"；升降整定须"已回零 + 行程中部 + 正反交替 + 软限位即停"；
+   任一超调 > `max_overshoot_pct` 或反馈中断即 ESTOP 并回滚；**中止轮的参数不可提交**（见 §5.3）。
+9. **单位**：线上统一 `mm / mm/s / mm/s² / deg / ms / %`；`cm` 只在 UI（`displayUnit`）。
+10. **封存与审计**：所有配置表（含 `profiles/*.json`）由 `bt-debugd seal` 写 `_header`；
+    篡改/未封存 → 拒载并回退 `generic_v1_2`；所有变更类请求写 `target: "audit"` 日志。
+
+---
+
+## 4. 契约修正（Lead 决定，已进 `docs/ws_v13_contract.md`）
+
+Wave 2 的证据推翻了 Wave 1 冻结文本里的三处，已按流程修正：
+
+1. **能力位拒绝码：`2008`/`3002` → `2004`**。`errors` 表里 `2008` 是「参数元数据表不合法」、
+   `3002` 是「违背门禁规则」，都不表示缺能力位；既有码中唯一语义贴近的是
+   `2004 REJECT_UNSUPPORTED_PARAM`（T2 按此实现，Lead 复核后改契约而非改实现）。
+   未新造任何错误码。
+2. **`estop` 的 `ok`**：契约承诺"已发出即 `ok: true`"。`session` 层对无应答返回
+   `ok = false` + `unconfirmed = true`（"可能已执行"），**由宿主/WS 层对 ESTOP 特判**渲染为
+   `ok = true` 并附 `source`。宿主侧写成"提升已发出状态"（`ok || unconfirmed`），不是无条件置真。
+3. **`autotune.status` 形状**：以实际冻结的 `session::TuneStatus` 为准
+   （`fitted` 是数组、`phase` snake_case、另有 `stepIndex/abort/message`），不是契约摘要里的
+   `fitted?: {kp,ki,kd}`。T4 前端两种都兼容，Lead 更新契约。
+
+---
+
+## 5. Wave 3 集成与自查
+
+### 5.1 已接通的路由
+
+新增请求：`estop` / `motor.ctrl` / `servo.ctrl` / `chassis.move` / `telemetry.subscribe` /
+`profile.get` / `autotune.{start,status,cancel,commit}`，全部经主机 actor 单线程串行化（同一时刻只有一个
+设备请求在飞）。既有 `link.*` / `device.presets.*` / `device.relaunch` / `servo.set` / `param.*` /
+`pset.*` / `flash.save` / `calib.zero` / `perf.*` / `debug.*` / `config.table` 逐字段保持兼容
+（`config.table` 只**追加** `telemetryMeta`/`profile`）。
+
+新增/追加事件：`action`、`latency`、`estop`（`host` / `device` 两种来源，后者由 `CMD_STATE` 的
+`0x02/0x07/0x08/0x10/0x11/0x12` 派生）、`profile`、`telemetry_meta`；`hello` 追加
+`caps/deviceModel/capsFallback/capsWarning/profile/telemetryMeta/linkType/linkName`；
+`link` 追加 `linkType`/`linkName`（由 `LinkSpec` 判定，不让前端猜）。
+
+鉴权沿用既有 HttpOnly Cookie（`btdv_token`）+ Origin 白名单，未因 v1.3 放宽。
+
+### 5.2 新增 `backend/bin/bt-debugd/src/v13.rs`
+
+WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_meta`/`estop`/`autotune.status`）。
+其中包含 `snake_case → camelCase` 转换：`ActiveProfile` 是**文件**格式（保持 snake_case，
+由 `bt-debugd seal` 写、`load_checked` 读），WS 层按契约输出 camelCase——两套命名不再互相渗透。
+
+### 5.3 后台安全审查的 6 条发现：处理结果
+
+自动安全审查针对本次新增代码提出 6 条，**5 条已修、1 条部分修并记录残余**（提交 `536c162`）：
+
+| # | 发现 | 处理 |
+| :--- | :--- | :--- |
+| 1 | 动作参数 `unwrap_or(0.0)` 静默补零、未拒非有限值 | 已修：`target`/`value`/`speed` 必须存在且有限（`1e400` 会被解析成 `inf`，故先判 `is_finite`），缺失即 `bad(..)` |
+| 2 | 未声明 `servoId` 走 `_ => Ok(angle)`（放行） | 已修：统一走 `gate::motion::effective_servo_limit`，未声明即拒绝 2002 |
+| 3 | 未声明 `mode` 走 `_ => target`（绕开限幅） | 已修：统一走 `gate::motion::effective_motor_limit`，未接受即拒绝 2002；未知机型改保守上限 |
+| 4 | ESTOP 的 `ok` 被无条件置真 | 已修：改为"已发出"判定（`ok \|\| unconfirmed`），`unconfirmed` 照常随包下发 |
+| 5 | 允许把**已中止**整定的参数提交（含写 Flash） | 已修：只有 `TunePhase::Done` 可提交；`Aborted`（超调/反馈中断/软限位/取消）拒绝提交 |
+| 6 | 急停可能排在已排队命令之后 | 部分修：actor 收到 `Estop` 时把**已排队未开始**的命令移至队尾、急停先发；**残余**：正在飞的那一条无法抢占，其等待上限为 `profile.action_timeout_ms`（默认 250 ms）。彻底抢占需要可取消的 in-flight 请求，属后续工作 |
+
+> 附带修正：`session` 内三处自实现 clamp 已删除，全部收敛到 T1 的 `gate::motion`（这也是铁律 5
+> "Profile ∩ gate" 的**唯一**实现处）。此前 generic / 未知机型与未声明执行器会**原值下发**，
+> 属真实安全缺口，非仅风格问题。
+
+### 5.4 封存验证
+
+`profiles/` 已纳入 `bt-debugd seal`。验证方式：把 `config.sample` 复制到临时目录后重新封存，
+`diff -rq` **无任何差异** ⇒ 仓库内 `profiles/*.json` 与 `reason/generic.json` 的 BTDV 头与 crc32 正确，
+真机上报 `example_car_warman39` 时能真正加载（不会静默回退 generic）。
+
+同时修正 `pdef/src/profile.rs` 中把 magic 写成 `BTDG` 的注释与一处测试（实为 `store::MAGIC = "BTDV"`）。
+
+---
+
+## 6. 验收证据
+
+### 6.1 全量门禁（均为实测）
+
+| 命令 | 结果 |
+| :--- | :--- |
+| `cargo test -p bt-debugd --test interop_golden` | 12 passed / 0 failed（直接读 `docs/v13_golden_frames.json` 的 20 帧固件字节） |
+| `cargo test --workspace` | 31 个测试目标全部 `ok`，0 failed |
+| `cargo clippy --workspace -- -D warnings` | `Finished`，**0 warning** |
+| `cd frontend && npm run build` | `vue-tsc` 0 error + `vite build` 成功（含新 `WorkbenchView`） |
+
+测试分布（节选）：protocol 28、pdef 22、gate 22、store 13、session 44 + `v13_actions` 9、
+transport 14 + `sim_firmware` 9、bt-debugd（含 golden/AC）若干。
+
+### 6.2 金样与协议一致性
+
+`interop_golden` 覆盖：HELLO 尾部解码后再编码与固件字节一致、四条动作指令、
+错误码（result）、新 reason 码的状态推送、三条遥测通道、畸形尾部回退不拒连。
+
+### 6.3 运行期冒烟（模拟固件 + 真实前端）
+
+以 `bt-debugd serve --sim --config-dir config.sample --dist frontend/dist --model BT24` 起动，
+用浏览器打开真实 UI 联调，实测到：
+
+- HELLO 无 v1.3 尾部（模拟固件 `proto_ver = 0x0100`）→ 日志
+  `HELLO 尾部不可用…按 caps=0 回退 generic_v1_2，连接继续`，**未拒连**；
+- 工作台正确渲染 `profile.get`：显示名「通用 v1.2（保守回退）」、机型 `—`、动作超时 250 ms、
+  `caps = 0x00000000`，并显示黄条「当前为 v1.2 兼容模式…动作工作台不可用。急停按钮保持可见但置灰。」；
+- 顶部 **急停按钮确实可见但 `disabled`**，tooltip 为「当前固件不支持（v1.2 兼容模式）」；
+- 遥测通道落到模块表回退（`ch 0x01 电机 / 0x02 陀螺仪 / 0x03 整车`），实时曲线持续刷新
+  （证明 `telemetry_meta` 优先级与 WS 推送链路正确）。
+
+即：**WS 契约 → 后端路由/事件 → 前端消费**这条链在真实浏览器里跑通了 v1.2 回退分支。
+
+### 6.4 未验证项（务必人工完成）
+
+1. **真机 v1.3 正向路径**：需要一台上报 v1.3 尾部（`caps ≠ 0`）的设备，验证
+   `estop`/`motor.ctrl`/`servo.ctrl`/`chassis.move` 的实机动作、`clampedDeg` 回写与三段延迟真实数值。
+2. **BLE 延迟实测**：`sentToAckMs`/`ackToMotionMs`/`sentToMotionMs` 与 PING RTT 的现场数值
+   （BT24 的 6 ms 分片与连接间隔抖动是 `action_timeout_ms = 250 ms` 默认值的由来，需现场复核）。
+3. **8 小时长稳**：既有 soak 流程照跑（本报告未包含）。
+4. **整定收敛性**：硬件上的 `autotune.*` 全流程（含中止与回滚的真实表现）。
+5. 仓库内 `scripts/e2e/bt_workbench_e2e.mjs` 是**纯步骤清单**，未进自动门禁，需在有活 app/设备时人工执行。
+
+---
+
+## 7. 已知残余与后续建议
+
+1. **gate 运动包络未接线**：`gate::motion` 已接受 `gate: LimitRange` 参数，但当前
+   `config/gate/*` 规则文件尚不含运动幅度，故 `Session` 传入中性（无界）包络，
+   实际生效的是"Profile 上下限 + 保守回退"。日后在 gate 文件里加运动幅度即可**无需改代码**生效。
+2. **急停残余延迟**：见 §5.3 #6（in-flight 请求不可抢占，上限 `action_timeout_ms`）。
+3. **前端本地拒绝码**：T4 的 `capsAllow` 在本地拒绝时提示文案取 `2008/3002`；真正上线前一律由后端
+   以 `2004` 拒绝。语义重复但不影响安全（两者都在既有错误码表内），后续统一为 `2004` 更整洁。
+4. **`--all-targets` 下的历史 warning**：`crates/framing/examples/gen_fixtures.rs`（`ptr_arg`）与
+   `bin/bt-debugd/tests/phase4_ac.rs`（4 处 `field_reassign_with_default`）在
+   `cargo clippy --workspace **--all-targets**` 下仍报 warning。**门禁命令**
+   `cargo clippy --workspace -- -D warnings` **为 0 warning**；这 5 处是 v1.3 之前的既有技术债，
+   未纳入本次门禁口径。
+5. **`1bb9906…d92b3ad` 前端 4 个提交**由 T4 在 worktree 内验证（`vue-tsc` + `build` 0 error），
+   Lead 在合并后重跑了 `npm run build` 并做了 §6.3 的真实浏览器联调。
+
+---
+
+## 8. 固件侧交接备注（来自 `car` 会话，记录备查）
+
+- `btdbg-sdk-ready` 标签**最终停在 `fbfd820`**，且 `btdbg-sdk-ready^ == e15ab975…`（等于金样里的
+  `source_sha`）；该约束写在 `docs/protocol-v1.3.md` 明文里。期间标签曾被前移又复原，
+  **两个交付文件的 blob 自始至终未变**：
+  protocol `c8174d335c8ebd454dd31f0540f5975412bda59c`、金样 `16d26ca480bd0e6d310097d1fe49950414aa71c3`。
+- 标签之后另有安全加固提交（`DEBUG_VISION_ENABLE` 由 fail-open 改为显式 opt-in），只动构建配置，
+  不触协议与金样。
+- 校验金样新旧请以 JSON 的 `source_sha` 字段为准。
+- 固件侧 `docs/BTDBG_SDK_PORTING_REPORT.md` 记录了 7 项已知偏差，其中与上位机相关者已在上文
+  §5/§7 覆盖（畸形尾部回退、能力位语义、限幅保守值）。
+
+---
+
+## 9. 复核入口
+
+```bash
+# 门禁（cargo 不在 PATH 时用 $USERPROFILE/.cargo/bin/cargo）
+cargo test -p bt-debugd --test interop_golden
+cargo test --workspace
+cargo clippy --workspace -- -D warnings
+cd frontend && npm run build
+
+# 协议/金样溯源
+git show btdbg-sdk-ready:docs/protocol-v1.3.md | head -1     # 首行 marker
+python -c "import json;d=json.load(open('docs/v13_golden_frames.json'));print(d['source_tag'],d['source_sha'])"
+
+# 模拟固件联调
+bt-debugd serve --sim --config-dir config.sample --dist frontend/dist --model BT24
+```
