@@ -373,6 +373,8 @@ pub enum ProfileError {
     Parse { path: String, source: serde_json::Error },
     #[error("{path}: 设备 Profile 校验失败: {first}")]
     Invalid { path: String, first: String, issues: Vec<ProfileIssue> },
+    #[error("device_model {model:?}: 不是合法机型名（含分隔符/超长/空），拒绝用作文件名（回退 generic_v1_2）")]
+    UnsafeModel { model: String },
 }
 
 impl ProfileError {
@@ -433,6 +435,25 @@ impl ActiveProfile {
             return Err(ProfileError::Invalid { path: path.display().to_string(), first, issues });
         }
         Ok(profile)
+    }
+
+    /// Load the profile for `device_model` from `config_dir`, falling back to
+    /// [`Self::generic_v1_2`] whenever the file cannot be trusted.
+    ///
+    /// Returns the profile the host should run against plus the reason it fell back
+    /// (`None` means the model's sealed profile loaded **and** validated). Every failure
+    /// path — an unsafe `device_model` (separator / `..` / too long), a missing file, an
+    /// unsealed or tampered file, or a payload that fails [`Self::validate`] — returns the
+    /// conservative fallback rather than guessing a motion range. The caller must keep the
+    /// second element only for the load log; it never re-enables motion.
+    pub fn load_for(config_dir: &Path, device_model: &str) -> (Self, Option<ProfileError>) {
+        let Some(path) = profile_path(config_dir, device_model) else {
+            return (Self::generic_v1_2(), Some(ProfileError::UnsafeModel { model: device_model.to_string() }));
+        };
+        match Self::load_checked(&path) {
+            Ok(profile) => (profile, None),
+            Err(error) => (Self::generic_v1_2(), Some(error)),
+        }
     }
 
     /// The v1.2 fallback: no caps, no motion, module telemetry table, no auto-tune.
@@ -778,6 +799,79 @@ mod tests {
         let profile = ActiveProfile::from_json_str(EXAMPLE_CAR_PAYLOAD).expect("canonical profile parses");
         profile.validate().expect("canonical profile validates");
         profile
+    }
+
+    /// The shipped `config.sample/profiles/generic_v1_2.json` must be byte-for-byte the
+    /// code fallback, so an unknown model and a matched-but-empty profile stay identical.
+    #[test]
+    fn generic_profile_file_matches_the_code_fallback() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config.sample/profiles/generic_v1_2.json");
+        let text = std::fs::read_to_string(&path).expect("config.sample/profiles/generic_v1_2.json is checked in");
+        let from_file = ActiveProfile::from_json_str(&text).expect("sealed generic profile parses");
+        assert_eq!(from_file, ActiveProfile::generic_v1_2());
+    }
+
+    /// Write `payload` to `config_dir/profiles/<model>.json`, then seal it with the real
+    /// `store` envelope so the loader sees a `BTDV` header + crc32.
+    fn write_profile(config_dir: &Path, model: &str, payload: &str) -> PathBuf {
+        let path = profile_path(config_dir, model).expect("test model names are safe");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = format!(
+            "{{\"_header\":{{\"magic\":\"BTDV\",\"schema_version\":1,\"payload_len\":0,\"crc32\":0}},\"payload\":{payload}}}"
+        );
+        std::fs::write(&path, body).unwrap();
+        store::seal_file(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn load_for_reads_a_sealed_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        write_profile(dir.path(), "example_car_warman39", EXAMPLE_CAR_PAYLOAD);
+        let (profile, error) = ActiveProfile::load_for(dir.path(), "example_car_warman39");
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(profile.device_model, "example_car_warman39");
+        assert!(!profile.is_generic());
+    }
+
+    #[test]
+    fn load_for_rejects_a_tampered_payload_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_profile(dir.path(), "example_car_warman39", EXAMPLE_CAR_PAYLOAD);
+        // Hand-edit the payload without resealing: crc32 no longer matches the bytes.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tampered = text.replacen("\"caps\": 79", "\"caps\": 4095", 1);
+        assert_ne!(tampered, text, "the marker must be present in the sealed payload");
+        std::fs::write(&path, tampered).unwrap();
+        let (profile, error) = ActiveProfile::load_for(dir.path(), "example_car_warman39");
+        assert!(profile.is_generic() && profile.caps == 0);
+        assert!(matches!(error, Some(ProfileError::Seal(_))), "{error:?}");
+    }
+
+    #[test]
+    fn load_for_refuses_an_unsafe_model_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "x".repeat(33);
+        for bad in ["../evil", "a/b", "a\\b", "c:d", "..", long.as_str()] {
+            let (profile, error) = ActiveProfile::load_for(dir.path(), bad);
+            assert!(profile.is_generic(), "{bad:?} must fall back");
+            assert!(matches!(error, Some(ProfileError::UnsafeModel { .. })), "{bad:?}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn load_for_falls_back_on_a_malformed_payload_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        // Sealed but structurally incomplete: the seal is fine, `validate`/parse is not.
+        write_profile(dir.path(), "broken", "{\"profile_version\":1}");
+        let (profile, error) = ActiveProfile::load_for(dir.path(), "broken");
+        assert!(profile.is_generic());
+        assert!(matches!(error, Some(ProfileError::Invalid { .. }) | Some(ProfileError::Parse { .. })), "{error:?}");
+
+        // A missing file is also a silent, non-panicking fallback.
+        let (missing, error) = ActiveProfile::load_for(dir.path(), "never_seen");
+        assert!(missing.is_generic() && error.is_some());
+        assert_eq!(missing, ActiveProfile::generic_v1_2());
     }
 
     #[test]
