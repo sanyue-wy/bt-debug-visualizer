@@ -1,8 +1,9 @@
 use super::*;
 use crate::assoc::RetryPolicy;
 use protocol::{
-    encode_get_response, encode_list_response, encode_set_response, ListItem, CMD_GET, CMD_HELLO,
-    CMD_LIST, CMD_PSET_VERSION, CMD_REPORT_RATE, CMD_SET, CMD_ZERO_CALIB,
+    encode_get_response, encode_list_response, encode_set_response, ListItem, CAP_CHASSIS_DIFF,
+    CAP_ESTOP, CAP_LIFT_AXIS, CAP_MOTOR_CTRL, CAP_SERVO_CTRL, CMD_CHASSIS_MOVE, CMD_ESTOP, CMD_GET,
+    CMD_HELLO, CMD_LIST, CMD_PSET_VERSION, CMD_REPORT_RATE, CMD_SERVO_CTRL, CMD_SET, CMD_ZERO_CALIB,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -79,18 +80,29 @@ impl Harness {
     }
 }
 
+/// A v1.2 device: `proto_ver = 0x0100` and no caps tail.
+const V12_PROTO_VER: u16 = 0x0100;
+
+fn hello_info(proto_ver: u16) -> HelloInfo {
+    HelloInfo { proto_ver, state: DeviceState::Idle.report_value(), uid: [0x11; 12], fw_ver: 0x0102, pset_ver: 3, rate: 50 }
+}
+
 fn hello_frame(req: &Frame) -> Vec<Frame> {
-    HelloInfo {
-        proto_ver: SUPPORTED_PROTO_VER,
-        state: DeviceState::Idle.report_value(),
-        uid: [0x11; 12],
-        fw_ver: 0x0102,
-        pset_ver: 3,
-        rate: 50,
-    }
-    .encode_frame(req.seq)
-    .map(|f| vec![f])
-    .unwrap_or_default()
+    hello_info(V12_PROTO_VER).encode_frame(req.seq).map(|f| vec![f]).unwrap_or_default()
+}
+
+/// A v1.3 device with a well-formed tail (Example_Car reports caps `0x4F`).
+fn hello_frame_v13(req: &Frame, caps: u32, model: &str) -> Vec<Frame> {
+    let tail = HelloCaps { caps, device_model: model.to_string(), warning: None };
+    hello_info(PROTO_VER_V1_3).encode_frame_with_tail(req.seq, &tail).map(|f| vec![f]).unwrap_or_default()
+}
+
+/// A v1.3 device whose tail is malformed: `model_len` claims 40 bytes, only 3 follow.
+fn hello_frame_malformed_tail(req: &Frame) -> Vec<Frame> {
+    let mut payload = hello_info(PROTO_VER_V1_3).encode_frame(req.seq).unwrap().payload;
+    payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x4F, 40]);
+    payload.extend_from_slice(b"abc");
+    Frame::response(CMD_HELLO, req.seq, ResultCode::Accepted, payload).map(|f| vec![f]).unwrap_or_default()
 }
 
 /// In-memory device: SET stores, GET returns, version/rate writes are accepted.
@@ -154,6 +166,67 @@ async fn hello_reports_identity_and_versions() {
     assert_eq!(report.pset_ver, 3);
     assert_eq!(h.session.device_pset_ver, 3);
     assert_eq!(h.session.report_hz, 50);
+}
+
+/// v1.3 appendix A §1: the tail unlocks `0x31..0x34` for this device only, and the gate is the
+/// device's own bitmap — not the profile file, not a guess.
+#[tokio::test]
+async fn hello_v13_tail_reports_caps_and_enables_motion() {
+    let example_car = CAP_ESTOP | CAP_MOTOR_CTRL | CAP_SERVO_CTRL | CAP_CHASSIS_DIFF | CAP_LIFT_AXIS;
+    let mut h = Harness::new(move |req| {
+        if req.cmd == CMD_HELLO {
+            hello_frame_v13(req, example_car, "example_car_warman39")
+        } else {
+            vec![]
+        }
+    });
+    let mut send = h.send();
+    let report = h.session.hello(&mut send).await.expect("hello");
+
+    assert_eq!(report.proto_ver, PROTO_VER_V1_3);
+    assert_eq!(report.caps, example_car);
+    assert_eq!(report.device_model, "example_car_warman39");
+    assert!(!report.caps_fallback);
+    assert_eq!(report.caps_warning, None);
+    // v1.2 fields are untouched by the tail.
+    assert_eq!(report.fw_ver, 0x0102);
+    assert_eq!(report.pset_ver, 3);
+
+    for cmd in [CMD_ESTOP, CMD_MOTOR_CTRL, CMD_SERVO_CTRL, CMD_CHASSIS_MOVE] {
+        assert!(h.session.supports(cmd), "0x{cmd:02X} must be allowed by caps {example_car:#010x}");
+    }
+    assert!(h.session.supports_motion());
+    // v1.2 commands never needed a bit.
+    assert!(h.session.supports(CMD_SET) && h.session.supports(CMD_SAVE));
+}
+
+/// A v1.2 device, and a v1.3 device with a malformed tail, both land on `generic_v1_2`: the
+/// link stays up, the v1.2 features keep working and nothing motion-related may be sent.
+#[tokio::test]
+async fn hello_v12_and_malformed_tails_fall_back_to_generic_v1_2() {
+    for (name, handler) in [
+        ("v1.2 (no tail)", hello_frame as fn(&Frame) -> Vec<Frame>),
+        ("v1.3 malformed tail", hello_frame_malformed_tail),
+    ] {
+        let mut h = Harness::new(move |req| if req.cmd == CMD_HELLO { handler(req) } else { vec![] });
+        let mut send = h.send();
+        let report = h.session.hello(&mut send).await.unwrap_or_else(|e| panic!("{name}: 不得拒连: {e}"));
+
+        assert_eq!(report.caps, 0, "{name}");
+        assert!(report.device_model.is_empty(), "{name}");
+        assert!(report.caps_fallback, "{name}");
+        assert!(report.caps_warning.is_some(), "{name}");
+        assert!(h.session.hello_caps.is_fallback(), "{name}");
+
+        for cmd in [CMD_ESTOP, CMD_MOTOR_CTRL, CMD_SERVO_CTRL, CMD_CHASSIS_MOVE] {
+            assert!(!h.session.supports(cmd), "{name}: 0x{cmd:02X} 未获能力位，必须拒绝");
+        }
+        assert!(!h.session.supports_motion(), "{name}");
+        // v1.2 features stay available, and the profile is the documented fallback.
+        assert!(h.session.supports(CMD_SET) && h.session.supports(CMD_SAVE), "{name}");
+        assert!(h.session.profile.is_generic(), "{name}");
+        assert!(!h.session.hello_caps.has_tail(), "{name}");
+    }
 }
 
 #[tokio::test]

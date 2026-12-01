@@ -14,20 +14,23 @@ use crate::assoc::{Client, ClientError, RequestClass};
 use crate::paramset::{ChangeEntry, ChangeResult, ParamSet};
 use device::DeviceState;
 use gate::Gate;
-use pdef::{Access, DType, ModelTable, ParamMeta};
+use pdef::{Access, ActiveProfile, DType, ModelTable, ParamMeta};
 use protocol::{
     encode_get, encode_list_request, encode_pset_version, encode_report_rate, encode_set,
     encode_zero_calib, parse_get_response, parse_list_response, parse_report_rate,
-    parse_set_response, Frame, HelloInfo, ParamId, ResultCode, Value, ValueType, CMD_GET, CMD_HELLO,
-    CMD_LIST, CMD_PSET_VERSION, CMD_REPORT_RATE, CMD_SAVE, CMD_SET, CMD_ZERO_CALIB,
+    parse_set_response, Frame, HelloCaps, HelloInfo, ParamId, ResultCode, Value, ValueType,
+    CMD_CHASSIS_MOVE, CMD_GET, CMD_HELLO, CMD_LIST, CMD_MOTOR_CTRL, CMD_PSET_VERSION,
+    CMD_REPORT_RATE, CMD_SAVE, CMD_SERVO_CTRL, CMD_SET, CMD_ZERO_CALIB, PROTO_VER_V1_3,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Frozen protocol version, encoded as major.minor (`0x0100` = v1.0, appendix A v1.2 §5.1).
-pub const SUPPORTED_PROTO_VER: u16 = 0x0100;
+/// Highest protocol version this host speaks: `0x0100` = v1.2 appendix, `0x0103` = v1.3.
+/// A device reporting anything above this is refused (1005); anything at or below is accepted,
+/// and older devices simply get no `0x31..0x34` (see [`Session::supports_motion`]).
+pub const SUPPORTED_PROTO_VER: u16 = PROTO_VER_V1_3;
 /// HELLO `proto_ver` at or above this means the firmware de-duplicates actions by (cmd, seq).
 pub const PROTO_ACTION_DEDUP: u16 = 0x0100;
 /// AC-14 / R25: at most 16 parameters per group download.
@@ -166,6 +169,15 @@ pub struct HelloReport {
     pub fw_ver: u16,
     pub pset_ver: u32,
     pub rate: u8,
+    /// v1.3 capability bitmap from the HELLO tail; `0` for v1.2 firmware and for every
+    /// malformed tail (the host then stays on `generic_v1_2`).
+    pub caps: u32,
+    /// `device_model` from the HELLO tail; empty when the tail was absent or rejected.
+    pub device_model: String,
+    /// `true` when `caps`/`device_model` are the fallback rather than what the device sent.
+    pub caps_fallback: bool,
+    /// Why the tail was rejected (`None` when it decoded), for the audit log and the UI hint.
+    pub caps_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -175,6 +187,117 @@ pub enum CalibReply {
     Done,
     /// Device answered `6 进行中`; the completion arrives as a 0x43 push (≤10 s).
     InProgress,
+}
+
+// ---------------------------------------------------------------------------
+// v1.3 actions (0x31..0x34) — Wave 1 signature lock, implemented in Wave 2 (T2)
+// ---------------------------------------------------------------------------
+
+/// Three-segment latency of one action: `t_sent → t_ack → t_telem`.
+///
+/// The third segment is measured from the first telemetry sample whose `measured` magnitude
+/// exceeds [`ActiveProfile::telem_motion_threshold`]; channels without a measurement field
+/// leave it `None`. The pure `PING` RTT is kept separate — it is never mixed into these
+/// timers (appendix A v1.3 §2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionLatency {
+    pub sent_to_ack_ms: Option<u64>,
+    pub ack_to_motion_ms: Option<u64>,
+    pub sent_to_motion_ms: Option<u64>,
+    /// Round trip of the `PING` that fed the watchdog around this action.
+    pub ping_rtt_ms: Option<u64>,
+}
+
+/// `result` byte used when no answer arrived at all (no device value was transmitted).
+pub const NO_RESULT_BYTE: u8 = 0xFF;
+
+/// Outcome of one `0x31..0x34` action.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionOutcome {
+    pub cmd: u8,
+    pub seq: u8,
+    /// Raw result byte (`0 = OK`, appendix A v1.3 §2).
+    pub result: u8,
+    pub ok: bool,
+    /// `0x31` only: 1 = acknowledged first try, up to 5 (100 ms apart).
+    pub attempts: u8,
+    /// Non-idempotent action that was never acknowledged: it **may** have executed, so the
+    /// host reports it as unknown instead of "未生效" and never re-sends (max_attempts = 1).
+    pub unconfirmed: bool,
+    /// `0x32`: which motor the device echoed back (present on `OutOfRange` too).
+    pub motor_id: Option<u8>,
+    pub mode: Option<u8>,
+    /// `0x33`: the angle the firmware actually applied after its safety clamp.
+    pub clamped_deg: Option<f32>,
+    pub latency: ActionLatency,
+    pub message: Option<String>,
+}
+
+impl ActionOutcome {
+    /// The device acknowledged the action.
+    pub fn accepted(cmd: u8, seq: u8, latency: ActionLatency) -> Self {
+        Self {
+            cmd,
+            seq,
+            result: ResultCode::Accepted.byte(),
+            ok: true,
+            attempts: 1,
+            unconfirmed: false,
+            motor_id: None,
+            mode: None,
+            clamped_deg: None,
+            latency,
+            message: None,
+        }
+    }
+
+    /// The device answered, but refused (`OutOfRange`, `StateNotAllowed`, …).
+    pub fn rejected(cmd: u8, seq: u8, result: ResultCode, message: impl Into<String>, latency: ActionLatency) -> Self {
+        Self {
+            cmd,
+            seq,
+            result: result.byte(),
+            ok: false,
+            attempts: 1,
+            unconfirmed: false,
+            motor_id: None,
+            mode: None,
+            clamped_deg: None,
+            latency,
+            message: Some(message.into()),
+        }
+    }
+
+    /// Non-idempotent action that timed out: outcome unknown.
+    pub fn unacknowledged(cmd: u8, seq: u8, latency: ActionLatency) -> Self {
+        Self {
+            cmd,
+            seq,
+            result: NO_RESULT_BYTE,
+            ok: false,
+            attempts: 1,
+            unconfirmed: true,
+            motor_id: None,
+            mode: None,
+            clamped_deg: None,
+            latency,
+            message: None,
+        }
+    }
+}
+
+/// Live telemetry subscription (`0x41`). The host keeps a window per channel; the device keeps
+/// pushing at the rate set by `CMD_REPORT_RATE (0x20)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySubscription {
+    /// Channels the UI asked for, in request order.
+    pub channels: Vec<u8>,
+    pub report_hz: u8,
+    /// Monotonic id; a re-subscribe bumps it so stale samples can be discarded.
+    pub epoch: u64,
 }
 
 pub struct Session {
@@ -190,6 +313,12 @@ pub struct Session {
     /// Parameter-set version reported by the device in HELLO (0 = none).
     pub device_pset_ver: u32,
     pub report_hz: u8,
+    /// v1.3 tail from the HELLO handshake. `HelloCaps::default()` (caps = 0, fallback) until a
+    /// HELLO with a usable tail arrives, so every capability question fails closed.
+    pub hello_caps: HelloCaps,
+    /// Profile the session runs against: the device-model profile once matched, otherwise
+    /// [`ActiveProfile::generic_v1_2`]. Wave 3 fills this from the matched profile.
+    pub profile: ActiveProfile,
 }
 
 impl Session {
@@ -205,7 +334,20 @@ impl Session {
             pset: None,
             device_pset_ver: 0,
             report_hz: 50,
+            hello_caps: HelloCaps::default(),
+            profile: ActiveProfile::generic_v1_2(),
         }
+    }
+
+    /// May the host send `cmd` to *this* device? Consulted at the single send point so a v1.2
+    /// device (or one whose tail was rejected) can never receive `0x31..0x34`.
+    pub fn supports(&self, cmd: u8) -> bool {
+        self.hello_caps.supports_command(cmd)
+    }
+
+    /// `true` when the device advertises at least one motion command (`0x32..0x34`).
+    pub fn supports_motion(&self) -> bool {
+        [CMD_MOTOR_CTRL, CMD_SERVO_CTRL, CMD_CHASSIS_MOVE].iter().any(|cmd| self.supports(*cmd))
     }
 
     pub fn param(&self, id: &str) -> Result<&ParamMeta, OpsError> {
@@ -277,7 +419,10 @@ impl Session {
         if let Some(code) = crate::assoc::result_error_code(frame.result.unwrap_or(ResultCode::Busy)) {
             return Err(OpsError::new(code, format!("HELLO 被拒绝（result {:?}）", frame.result)));
         }
-        let info = HelloInfo::decode(&frame).map_err(|e| OpsError::new(e.code(), format!("HELLO 格式错误: {e}")))?;
+        // v1.3 keeps the 22 v1.2 payload bytes untouched and appends `caps | model_len | model`.
+        // A rejected tail is a warning, never a refusal: it just means no motion commands.
+        let (info, caps) =
+            HelloInfo::decode_with_tail(&frame).map_err(|e| OpsError::new(e.code(), format!("HELLO 格式错误: {e}")))?;
         if info.proto_ver > SUPPORTED_PROTO_VER {
             return Err(OpsError::new(
                 errors::PROTOCOL_VERSION_MISMATCH,
@@ -305,9 +450,26 @@ impl Session {
         }
         let uid = protocol::uid_hex(&info.uid);
         let uid_valid = protocol::uid_is_valid(&info.uid);
+        if let Some(warning) = caps.warning {
+            tracing::warn!(
+                target: "audit",
+                proto_ver = format_args!("{:#06x}", info.proto_ver),
+                "HELLO 尾部不可用（{warning}）；按 caps=0 回退 generic_v1_2，连接继续"
+            );
+        } else if info.proto_ver >= PROTO_VER_V1_3 {
+            tracing::info!(
+                target: "audit",
+                caps = format_args!("{:#010x}", caps.caps),
+                device_model = %caps.device_model,
+                "HELLO v1.3 尾部已解析"
+            );
+        }
         self.state = state;
         self.device_pset_ver = info.pset_ver;
         self.report_hz = info.rate;
+        let caps_warning = caps.warning.map(|w| w.to_string());
+        let caps_fallback = caps.is_fallback();
+        self.hello_caps = caps.clone();
         let report = HelloReport {
             proto_ver: info.proto_ver,
             state,
@@ -316,6 +478,10 @@ impl Session {
             fw_ver: info.fw_ver,
             pset_ver: info.pset_ver,
             rate: info.rate,
+            caps: caps.caps,
+            device_model: caps.device_model,
+            caps_fallback,
+            caps_warning,
         };
         self.hello = Some(report.clone());
         Ok(report)
@@ -877,6 +1043,75 @@ impl Session {
             pset.updated_at_ms = now_ms();
         }
         Ok(())
+    }
+
+    // -- v1.3 actions: signatures frozen in Wave 1, bodies written by T2 (Wave 2) --------
+
+    /// `CMD_ESTOP (0x31)`: idempotent safety stop.
+    ///
+    /// Contract: jump the queue (ahead of any queued motion frame), clear pending motion
+    /// requests, re-send every 100 ms up to 5 times, and answer `Ok` even when the device
+    /// stays silent — the UI must show "已发送" rather than a failure. Never blocked by the
+    /// capability gate: ESTOP is allowed whenever `CAP_ESTOP` is advertised, and the button
+    /// is simply greyed out when it is not.
+    pub async fn estop<F>(&mut self, _send: &mut F) -> Result<ActionOutcome, OpsError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        todo!("T2 (wave2/transport): 0x31 ESTOP — 插队发送 + 100 ms × 5 重发，见 docs/ws_v13_contract.md")
+    }
+
+    /// `CMD_MOTOR_CTRL (0x32)`: one motor/wheel/lift target.
+    ///
+    /// Non-idempotent (`max_attempts = 1`, ACK timeout = `profile.action_timeout_ms`): a
+    /// timeout returns [`ActionOutcome::unacknowledged`], never a silent retry. Limits are the
+    /// intersection of the profile and the `gate` rules, and the caps bit must be advertised.
+    pub async fn motor_ctrl<F>(&mut self, _id: u8, _mode: u8, _target: f32, _timeout_ms: u16, _send: &mut F) -> Result<ActionOutcome, OpsError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        todo!("T2 (wave2/transport): 0x32 MOTOR_CTRL — encode_motor_ctrl / parse_motor_ctrl_response")
+    }
+
+    /// `CMD_SERVO_CTRL (0x33)`: bucket/low-latency servo move.
+    ///
+    /// The answer carries `clamped_deg`; the UI must adopt the clamped value, not the request.
+    /// v1.2 links keep using [`Session::write_servos`] instead (dual-mode, see ServoView.vue).
+    pub async fn servo_ctrl<F>(&mut self, _id: u8, _angle_deg: f32, _duration_ms: u16, _send: &mut F) -> Result<ActionOutcome, OpsError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        todo!("T2 (wave2/transport): 0x33 SERVO_CTRL — encode_servo_ctrl / parse_servo_ctrl_response")
+    }
+
+    /// `CMD_CHASSIS_MOVE (0x34)`: stop / forward / turn / strafe.
+    ///
+    /// Non-idempotent. A new command interrupts the previous one; `mode = 0` disarms the
+    /// device watchdog.
+    pub async fn chassis_move<F>(&mut self, _mode: u8, _value: f32, _speed: f32, _timeout_ms: u16, _send: &mut F) -> Result<ActionOutcome, OpsError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        todo!("T2 (wave2/transport): 0x34 CHASSIS_MOVE — encode_chassis_move / parse_chassis_move_response")
+    }
+
+    /// Subscribe the host to the given `0x41` telemetry channels and return the handle.
+    ///
+    /// The subscription is host-side bookkeeping (which channels to keep and forward, and at
+    /// what rate); the device keeps pushing per `CMD_REPORT_RATE (0x20)`.
+    pub async fn subscribe_telemetry<F>(&mut self, _channels: &[u8], _send: &mut F) -> Result<TelemetrySubscription, OpsError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        todo!("T2 (wave2/transport): 0x41 订阅 — 见 docs/ws_v13_contract.md telemetry.subscribe")
+    }
+
+    /// Latest samples of one telemetry channel, oldest → newest, capped at `limit`.
+    ///
+    /// Consumed by the single-motor waveform (frontend) and by the auto-tuner's step response.
+    /// Empty when the channel was never seen.
+    pub fn telemetry_window(&self, _ch: u8, _limit: usize) -> Vec<(u32, Vec<f32>)> {
+        todo!("T2 (wave2/transport): 遥测窗口环形缓冲（前端波形 + AutoTuner 阶跃响应共用）")
     }
 
     /// Parse a SET response echo (golden frame) when a caller needs the exact device value.

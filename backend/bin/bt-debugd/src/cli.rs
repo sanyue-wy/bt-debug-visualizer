@@ -40,7 +40,7 @@ pub enum Command {
     Selftest(SelftestArgs),
     /// 门禁规则工具：手改规则文件后重算 payload_len 与 crc32
     Gate(GateArgs),
-    /// 封存配置文件（参数表 / 原因表 / 遥测表）：重算 _header 与 crc32（R14、OI-11）
+    /// 封存配置文件（参数表 / 原因表 / 遥测表 / 设备 Profile）：重算 _header 与 crc32（R14、OI-11）
     Seal(SealArgs),
     /// 通过运行中的后端读取一个参数（AC-32）
     Read(ReadArgs),
@@ -221,7 +221,7 @@ pub struct ServeArgs {
 pub struct SealArgs {
     /// 要封存的文件（可重复）
     pub files: Vec<PathBuf>,
-    /// 未给文件时，处理该配置目录下的 pdef/、reason/、telemetry/
+    /// 未给文件时，处理该配置目录下的 pdef/、reason/、telemetry/、profiles/
     #[arg(long)]
     pub config_dir: Option<PathBuf>,
 }
@@ -284,17 +284,18 @@ fn ble_scan_command(args: BleScanArgs) -> i32 {
 }
 
 /// `bt-debugd seal`: recompute the R14 envelope for config files that are not gate rules
-/// (parameter tables, reason table, telemetry table). Unsealed/tampered files refuse to load.
+/// (parameter tables, reason table, telemetry table, device profiles). Unsealed/tampered
+/// files refuse to load.
 fn seal_command(args: SealArgs) -> i32 {
     let mut files: Vec<PathBuf> = args.files.into_iter().map(paths::absolute).collect();
     if files.is_empty() {
         let root = config_dir(args.config_dir);
-        for sub in ["pdef", "reason", "telemetry"] {
+        for sub in ["pdef", "reason", "telemetry", "profiles"] {
             collect_json_files(&root.join(sub), &mut files);
         }
     }
     if files.is_empty() {
-        println!("没有找到配置文件（pdef/、reason/、telemetry/）");
+        println!("没有找到配置文件（pdef/、reason/、telemetry/、profiles/）");
         return EXIT_OK;
     }
     let mut failed = false;

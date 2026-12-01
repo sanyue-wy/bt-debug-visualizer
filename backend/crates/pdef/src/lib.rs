@@ -14,6 +14,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub mod profile;
+pub use profile::{
+    profile_path, ActiveProfile, AutotuneActuator, AutotunePreconditions, AutotuneProfile, ChassisKind,
+    ChassisProfile, LimitRange, MotorKind, MotorLimits, MotorProfile, ParamGroups, ParamTriple, ProfileError,
+    ProfileIssue, ServoProfile, TelemetryChannelDef, TelemetryFieldDef, TelemetryFieldKind,
+    DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_TELEM_MOTION_THRESHOLD, PROFILE_SCHEMA_VERSION,
+    UNKNOWN_MODEL_MAX_OPEN_LOOP_PCT, UNKNOWN_MODEL_MAX_SPEED_MMPS,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DType {

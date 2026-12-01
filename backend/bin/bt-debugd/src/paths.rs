@@ -25,7 +25,7 @@ pub fn default_config_dir() -> PathBuf {
 
 /// Directories from R7. Missing ones are created; nothing is deleted.
 pub fn ensure_config_dirs(config_dir: &Path) -> std::io::Result<()> {
-    for sub in ["gate", "pdef", "params", "settings", "logs", "reason", "telemetry"] {
+    for sub in ["gate", "pdef", "params", "settings", "logs", "reason", "telemetry", "profiles"] {
         std::fs::create_dir_all(config_dir.join(sub))?;
     }
     Ok(())
