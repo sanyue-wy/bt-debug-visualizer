@@ -62,8 +62,13 @@ pub const fn is_device_command(cmd: u8) -> bool {
     matches!(cmd, CMD_STATE | CMD_TELEMETRY | CMD_HEARTBEAT | CMD_CALIB_DONE)
 }
 
+/// Non-idempotent commands: the host must send them with `max_attempts = 1`.
+///
+/// Single source of truth — [`is_v13_nonidempotent`] delegates here rather than keeping a
+/// second list that can drift. `CMD_ESTOP` is deliberately **absent**: it is idempotent and
+/// is re-sent on its own 100 ms × 5 schedule (appendix A v1.3 §3).
 pub const fn is_action_command(cmd: u8) -> bool {
-    matches!(cmd, CMD_SAVE | CMD_ZERO_CALIB)
+    matches!(cmd, CMD_SAVE | CMD_ZERO_CALIB) || is_v13_nonidempotent(cmd)
 }
 
 /// v1.3 motion commands introduced by appendix A §3.
@@ -71,9 +76,38 @@ pub const fn is_v13_motion_command(cmd: u8) -> bool {
     matches!(cmd, CMD_MOTOR_CTRL | CMD_SERVO_CTRL | CMD_CHASSIS_MOVE)
 }
 
-/// Non-idempotent v1.3 actions: the host must send them with `max_attempts = 1`.
+/// Non-idempotent v1.3 actions: the host must send them with `max_attempts = 1`, and a
+/// timeout means "unconfirmed, may already have executed" rather than "not applied".
 pub const fn is_v13_nonidempotent(cmd: u8) -> bool {
     is_v13_motion_command(cmd)
+}
+
+/// Capability bits (any one of them) that a command requires; `0` = no requirement.
+///
+/// A bit is advertised by the firmware only when the matching callback is registered
+/// (appendix A v1.3 §1), so this is the device's own statement about what it can do.
+pub const fn required_caps(cmd: u8) -> u32 {
+    match cmd {
+        CMD_ESTOP => CAP_ESTOP,
+        CMD_MOTOR_CTRL => CAP_MOTOR_CTRL,
+        CMD_SERVO_CTRL => CAP_SERVO_CTRL,
+        CMD_CHASSIS_MOVE => CAP_CHASSIS_DIFF | CAP_CHASSIS_MECANUM,
+        _ => 0,
+    }
+}
+
+/// Fail-closed capability check for the v1.3 action commands.
+///
+/// [`is_host_command`] answers "is this a legal host→device command byte" — a framing
+/// question. This answers "did *this* device say it can do it", and must be consulted at the
+/// single send point before any `0x31..0x34` frame leaves the host:
+///
+/// * `caps` comes from the negotiated HELLO tail, never from a profile file;
+/// * `caps = 0` (v1.2 firmware, or a rejected tail) denies every action command;
+/// * v1.2 commands (no required bits) stay allowed, so the v1.2 feature set is unaffected.
+pub const fn caps_allow(caps: u32, cmd: u8) -> bool {
+    let need = required_caps(cmd);
+    need == 0 || caps & need != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -685,10 +719,25 @@ impl HelloCaps {
         self.caps & cap != 0
     }
 
+    /// `true` when this device advertised `cmd`; see [`caps_allow`].
+    pub const fn supports_command(&self, cmd: u8) -> bool {
+        caps_allow(self.caps, cmd)
+    }
+
+    /// `true` when the tail decoded (nothing was rejected).
+    pub fn has_tail(&self) -> bool {
+        self.warning.is_none()
+    }
+
     /// `true` when no caps/model tail was usable — the host must stay on the
     /// `generic_v1_2` profile.
+    ///
+    /// Derived from the **data**, not just from `warning`, so the fail-closed direction is
+    /// unrepresentable: an empty bitmap *and* an empty model is a fallback even if some caller
+    /// built the value with `HelloCaps::default()` (which carries no warning). This matches
+    /// `pdef::ActiveProfile::is_generic`.
     pub fn is_fallback(&self) -> bool {
-        self.warning.is_some()
+        self.warning.is_some() || (self.caps == 0 && self.device_model.is_empty())
     }
 }
 
@@ -1719,6 +1768,51 @@ mod tests {
             assert!(is_v13_nonidempotent(CMD_SERVO_CTRL));
             assert!(!is_v13_nonidempotent(CMD_ESTOP), "ESTOP is idempotent and may be re-sent");
             assert!(!is_host_command(0x7F));
+
+            // One source of truth for the retry class: the motion commands are actions,
+            // ESTOP is not (it has its own 100 ms × 5 re-send schedule).
+            for cmd in [CMD_MOTOR_CTRL, CMD_SERVO_CTRL, CMD_CHASSIS_MOVE] {
+                assert!(is_action_command(cmd), "0x{cmd:02X} must be an Action (max_attempts = 1)");
+                assert_eq!(is_action_command(cmd), is_v13_nonidempotent(cmd));
+            }
+            assert!(!is_action_command(CMD_ESTOP));
+            assert!(is_action_command(CMD_SAVE) && is_action_command(CMD_ZERO_CALIB));
+        }
+
+        #[test]
+        fn motion_commands_need_the_capability_bit_from_hello() {
+            assert_eq!(required_caps(CMD_ESTOP), CAP_ESTOP);
+            assert_eq!(required_caps(CMD_MOTOR_CTRL), CAP_MOTOR_CTRL);
+            assert_eq!(required_caps(CMD_SERVO_CTRL), CAP_SERVO_CTRL);
+            assert_eq!(required_caps(CMD_CHASSIS_MOVE), CAP_CHASSIS_DIFF | CAP_CHASSIS_MECANUM);
+            assert_eq!(required_caps(CMD_SET), 0, "v1.2 commands carry no requirement");
+
+            // v1.2 firmware, or a rejected tail: nothing motion-related may be sent.
+            for cmd in [CMD_ESTOP, CMD_MOTOR_CTRL, CMD_SERVO_CTRL, CMD_CHASSIS_MOVE] {
+                assert!(!caps_allow(0, cmd), "0x{cmd:02X} must be denied with caps = 0");
+            }
+            // v1.2 commands keep working without any bitmap.
+            assert!(caps_allow(0, CMD_SET) && caps_allow(0, CMD_SAVE));
+
+            let example_car = 0x0000_004F;
+            assert!(caps_allow(example_car, CMD_ESTOP));
+            assert!(caps_allow(example_car, CMD_MOTOR_CTRL));
+            assert!(caps_allow(example_car, CMD_SERVO_CTRL));
+            assert!(caps_allow(example_car, CMD_CHASSIS_MOVE), "diff chassis only");
+            assert!(!caps_allow(CAP_ESTOP, CMD_MOTOR_CTRL), "one bit does not unlock the rest");
+            assert!(!caps_allow(CAP_MOTOR_CTRL | CAP_SERVO_CTRL, CMD_ESTOP));
+
+            // Same rule through the decoded tail.
+            let tail = HelloCaps { caps: example_car, device_model: "example_car_warman39".into(), warning: None };
+            assert!(tail.has_tail());
+            assert!(tail.supports_command(CMD_CHASSIS_MOVE));
+            assert!(!tail.is_fallback());
+            let bare = HelloCaps::default();
+            assert!(!bare.supports_command(CMD_ESTOP));
+            assert!(bare.is_fallback(), "default() is the fallback, warning or not");
+            let v13_without_callbacks = HelloCaps { caps: 0, device_model: "bare_v13".into(), warning: None };
+            assert!(!v13_without_callbacks.is_fallback(), "a real model is not a fallback");
+            assert!(!v13_without_callbacks.supports_command(CMD_MOTOR_CTRL));
         }
 
         #[test]
