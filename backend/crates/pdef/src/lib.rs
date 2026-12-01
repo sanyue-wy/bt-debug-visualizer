@@ -480,7 +480,11 @@ mod tests {
     fn sample_table_loads_and_is_consistent() {
         let table = ModelTable::from_json_str(SAMPLE).expect("sample table parses");
         assert_eq!(table.business_type, "car");
-        assert_eq!(table.params.len(), 25, "T5 car table: 6 position + 5 speed + 2 yaw + 6 gyro + 5 vehicle + 1 system");
+        assert_eq!(
+            table.params.len(),
+            33,
+            "T5 car table: 6 position + 5 speed + 2 yaw + 6 gyro + 5 vehicle + 1 system + 8 servo"
+        );
         let kp = table.params.iter().find(|p| p.id == "POS_KP").unwrap();
         assert_eq!(kp.default, 2.4);
         let filt = table.params.iter().find(|p| p.id == "GYRO_FILT").unwrap();
@@ -614,7 +618,7 @@ mod tests {
         let merged = load_overlay(dir.path(), &["car".to_string(), "gyro".to_string()]).unwrap();
         assert_eq!(merged.table.business_type, "car+gyro");
         assert_eq!(merged.table.params.iter().find(|p| p.id == "POS_KP").unwrap().max, 6.0);
-        assert_eq!(merged.table.params.len(), 25);
+        assert_eq!(merged.table.params.len(), 33);
 
         // Missing business type is a load error.
         let err = load_overlay(dir.path(), &["nope".to_string()]).unwrap_err();

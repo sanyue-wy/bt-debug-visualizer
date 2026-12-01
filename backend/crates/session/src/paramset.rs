@@ -245,10 +245,10 @@ mod tests {
     }
 
     #[test]
-    fn defaults_follow_the_25_row_table() {
+    fn defaults_follow_the_sample_table() {
         let set = ParamSet::from_defaults(&table(), "小车1", "1A2B3C4D5E6F708192A3B4C5", vec!["car".into()], 0);
         assert_eq!(set.pset_version, 1);
-        assert_eq!(set.values.len(), 25);
+        assert_eq!(set.values.len(), table().params.len());
         assert_eq!(set.value("POS_KP"), Some(2.4));
         assert_eq!(set.values["GYRO_FILT"].wire_type, ValueType::Uint8.byte());
         assert_eq!(set.values["ENC_CPR"].wire_type, ValueType::Uint16.byte());
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(kd.kind, DiffKind::OnlyLocal);
         let future = d.iter().find(|e| e.param_id == "FUTURE_PARAM").unwrap();
         assert_eq!(future.kind, DiffKind::OnlyDevice);
-        assert_eq!(d.iter().filter(|e| e.kind == DiffKind::Same).count(), 23);
+        assert_eq!(d.iter().filter(|e| e.kind == DiffKind::Same).count(), table.params.len() - 2);
     }
 
     #[test]

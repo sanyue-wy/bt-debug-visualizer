@@ -355,6 +355,7 @@ async fn group_is_refused_when_device_and_local_versions_differ() {
 #[tokio::test]
 async fn read_all_falls_back_to_get_and_marks_illegal_values() {
     let t = table();
+    let total = t.params.len();
     let mut h = Harness::new(move |req| match req.cmd {
         CMD_LIST => vec![Frame::response(CMD_LIST, req.seq, ResultCode::UnknownCommand, vec![]).unwrap()],
         CMD_GET => {
@@ -378,7 +379,7 @@ async fn read_all_falls_back_to_get_and_marks_illegal_values() {
     let mut send = h.send();
     let out = h.session.read_all(&mut send).await.unwrap();
     assert_eq!(out.source, "get");
-    assert_eq!(out.values.len(), 25);
+    assert_eq!(out.values.len(), total);
     assert_eq!(out.values["POS_KP"], 99.0);
     assert!(out.illegal.contains(&"POS_KP".to_string()));
     assert!((out.values["POS_KD"] - 0.1).abs() < 1e-6);
@@ -393,10 +394,48 @@ fn sample_value(p: &pdef::ParamMeta) -> Value {
 }
 
 #[tokio::test]
+async fn read_all_skips_table_rows_the_firmware_does_not_implement() {
+    let t = table();
+    let t2 = t.clone();
+    let mut h = Harness::new(move |req| match req.cmd {
+        CMD_LIST => {
+            let index = protocol::parse_list_request(&req.payload).unwrap();
+            // Firmware implements the original 25 rows only; the servo slots are absent.
+            let total = 25u16;
+            if index >= total {
+                return vec![];
+            }
+            let p = &t2.params[index as usize];
+            let item = ListItem {
+                total,
+                index,
+                id: ParamId::new(p.id.clone()).unwrap(),
+                value: sample_value(p),
+            };
+            vec![Frame::response(CMD_LIST, req.seq, ResultCode::Accepted, encode_list_response(&item).unwrap()).unwrap()]
+        }
+        CMD_GET => {
+            let id = protocol::parse_get(&req.payload).unwrap();
+            if id.as_str().starts_with("SERVO") {
+                return vec![Frame::response(CMD_GET, req.seq, ResultCode::UnsupportedParam, vec![]).unwrap()];
+            }
+            let p = t2.params.iter().find(|p| p.id == id.as_str()).unwrap();
+            vec![Frame::response(CMD_GET, req.seq, ResultCode::Accepted, encode_get_response(&id, sample_value(p))).unwrap()]
+        }
+        _ => vec![],
+    });
+    let mut send = h.send();
+    let out = h.session.read_all(&mut send).await.unwrap();
+    assert_eq!(out.source, "list+get");
+    assert_eq!(out.values.len(), 25);
+    assert!(!out.values.contains_key("SERVO1_ANGLE"));
+}
+
+#[tokio::test]
 async fn list_sweep_reads_every_item_by_index() {
     let t = table();
     let total = t.params.len() as u16;
-    assert_eq!(total, 25);
+    assert_eq!(total, 33);
     let t2 = t.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -418,10 +457,10 @@ async fn list_sweep_reads_every_item_by_index() {
     let mut send = h.send();
     let out = h.session.read_all(&mut send).await.unwrap();
     assert_eq!(out.source, "list");
-    assert_eq!(out.values.len(), 25);
+    assert_eq!(out.values.len(), t.params.len());
     assert_eq!(out.values["POS_KP"], 2.4f32 as f64);
-    // One request per item, index 0..24, no GET fallback.
-    assert_eq!(calls.load(Ordering::Relaxed), 25);
+    // One request per item, no GET fallback.
+    assert_eq!(calls.load(Ordering::Relaxed), t.params.len());
 }
 
 #[tokio::test]
@@ -434,8 +473,8 @@ async fn list_total_change_restarts_once_then_fails_with_1007() {
         CMD_LIST => {
             count.fetch_add(1, Ordering::Relaxed);
             let index = protocol::parse_list_request(&req.payload).unwrap();
-            // Acceptance case: at the 10th item `total` grows from 25 to 26.
-            let total = if index >= 9 { 26 } else { 25 };
+            // Acceptance case: at the 10th item `total` grows by one.
+            let total = if index >= 9 { 34 } else { 33 };
             let p = &t2.params[index as usize];
             let item = ListItem {
                 total,
@@ -459,6 +498,7 @@ async fn list_total_change_restarts_once_then_fails_with_1007() {
 async fn list_index_mismatch_is_discarded_and_requested_again() {
     let t = table();
     let t2 = t.clone();
+    let total = t.params.len();
     let wrong_once = Arc::new(AtomicUsize::new(0));
     let flag = wrong_once.clone();
     let mut h = Harness::new(move |req| match req.cmd {
@@ -471,7 +511,7 @@ async fn list_index_mismatch_is_discarded_and_requested_again() {
             };
             let p = &t2.params[answered as usize];
             let item = ListItem {
-                total: 25,
+                total: t2.params.len() as u16,
                 index: answered,
                 id: ParamId::new(p.id.clone()).unwrap(),
                 value: sample_value(p),
@@ -483,7 +523,7 @@ async fn list_index_mismatch_is_discarded_and_requested_again() {
     let mut send = h.send();
     let out = h.session.read_all(&mut send).await.unwrap();
     assert_eq!(out.source, "list");
-    assert_eq!(out.values.len(), 25);
+    assert_eq!(out.values.len(), total);
     assert_eq!(out.values["POS_KI"], 0.0);
 }
 
@@ -567,4 +607,50 @@ async fn link_loss_mid_group_keeps_applied_items_and_stops() {
     assert_eq!(h.session.pset.as_ref().unwrap().pset_version, 1);
     assert_eq!(store.lock().unwrap()["POS_KP"], 3.5);
     assert_ne!(store.lock().unwrap()["POS_KI"], 0.5, "the failed item was not written");
+}
+
+#[tokio::test]
+async fn servo_batch_writes_every_slot_and_keeps_going_after_a_rejection() {
+    let store = seeded();
+    let mut h = Harness::new(device_handler(store.clone(), Some("SERVO2_ANGLE".into())));
+    let mut pset = ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 5);
+    pset.pset_version = 5;
+    h.session.pset = Some(pset);
+    h.session.device_pset_ver = 5;
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h
+        .session
+        .write_servos(&[(1, 30.0), (2, 60.0), (3, 120.0)], &mut send, &mut read)
+        .await
+        .unwrap();
+    assert_eq!(out.applied, 2, "{out:?}");
+    assert_eq!(out.failed, 1);
+    assert_eq!(out.servos.len(), 3);
+    assert_eq!(out.servos[1].param_id, "SERVO2_ANGLE");
+    assert_eq!(out.servos[1].result, ChangeResult::Rejected);
+    assert_eq!(store.lock().unwrap()["SERVO1_ANGLE"], 30.0);
+    assert_eq!(store.lock().unwrap()["SERVO3_ANGLE"], 120.0);
+    assert_eq!(store.lock().unwrap()["SERVO2_ANGLE"], 90.0, "rejected slot keeps its value");
+    assert_eq!(
+        h.session.pset.as_ref().unwrap().pset_version,
+        5,
+        "servo angles are actions; the parameter-set version must not move"
+    );
+}
+
+#[tokio::test]
+async fn servo_batch_rejects_bad_index_and_range_before_sending() {
+    let store = seeded();
+    let mut h = Harness::new(device_handler(store.clone(), None));
+    h.session.pset = Some(ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0));
+    let mut send = h.send();
+    let mut read = h.send();
+    for bad in [vec![(0u8, 90.0)], vec![(9u8, 90.0)], vec![(1u8, 90.0), (1u8, 120.0)]] {
+        let err = h.session.write_servos(&bad, &mut send, &mut read).await.unwrap_err();
+        assert_eq!(err.code, errors::ILLEGAL_VALUE, "{bad:?}: {err}");
+    }
+    let err = h.session.write_servos(&[(1, 300.0)], &mut send, &mut read).await.unwrap_err();
+    assert_eq!(err.code, errors::DOWNSTREAM_OUT_OF_RANGE, "{err}");
+    assert_eq!(store.lock().unwrap()["SERVO1_ANGLE"], 90.0, "nothing was sent");
 }

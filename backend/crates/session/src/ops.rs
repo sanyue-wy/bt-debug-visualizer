@@ -32,6 +32,14 @@ pub const SUPPORTED_PROTO_VER: u16 = 0x0100;
 pub const PROTO_ACTION_DEDUP: u16 = 0x0100;
 /// AC-14 / R25: at most 16 parameters per group download.
 pub const MAX_BATCH: usize = 16;
+/// Servo debug module: fixed angle slots `SERVO1_ANGLE` … `SERVO8_ANGLE` in the pdef.
+pub const MAX_SERVOS: u8 = 8;
+
+/// Parameter ID for a 1-based servo slot. The range is the UI/protocol contract; the pdef and
+/// firmware decide which slots actually exist.
+pub fn servo_param_id(index: u8) -> Option<String> {
+    (1..=MAX_SERVOS).contains(&index).then(|| format!("SERVO{index}_ANGLE"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[error("{code}: {message}")]
@@ -126,6 +134,15 @@ pub struct BatchOutcome {
     pub stopped_at: Option<String>,
     pub version_bumped: bool,
     pub pset_version: u32,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServoOutcome {
+    pub servos: Vec<WriteOutcome>,
+    pub applied: usize,
+    pub failed: usize,
     pub elapsed_ms: u64,
 }
 
@@ -395,7 +412,13 @@ impl Session {
         if !missing.is_empty() {
             source = if seen.is_empty() { "get" } else { "list+get" };
             for id in missing {
-                self.read_param(&id, send).await?;
+                match self.read_param(&id, send).await {
+                    Ok(_) => {}
+                    Err(e) if e.code == errors::UNSUPPORTED_PARAM => {
+                        tracing::info!(target: "audit", param = %id, "firmware does not implement this table row; skipped");
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(ReadOutcome {
@@ -469,7 +492,15 @@ impl Session {
     {
         let ids: Vec<String> = self.table.params.iter().map(|p| p.id.clone()).collect();
         for id in ids {
-            self.read_param(&id, send).await?;
+            match self.read_param(&id, send).await {
+                Ok(_) => {}
+                // A host table may list optional/overlay rows a given firmware does not implement
+                // (e.g. servo slots that are not wired). That must not abort the full read.
+                Err(e) if e.code == errors::UNSUPPORTED_PARAM => {
+                    tracing::info!(target: "audit", param = %id, "firmware does not implement this table row; skipped");
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -683,6 +714,60 @@ impl Session {
             version_bumped,
             pset_version,
             items,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Servo debug batch (≤ [`MAX_SERVOS`]): write each `SERVOn_ANGLE` in index order and keep
+    /// going after a rejection so the operator sees every slot's result. Angles are action-style
+    /// RAM values, so the parameter-set version is deliberately **not** bumped.
+    pub async fn write_servos<F1, F2>(
+        &mut self,
+        angles: &[(u8, f64)],
+        send: &mut F1,
+        read_send: &mut F2,
+    ) -> Result<ServoOutcome, OpsError>
+    where
+        F1: FnMut(&[u8]) -> Result<(), String>,
+        F2: FnMut(&[u8]) -> Result<(), String>,
+    {
+        if angles.is_empty() {
+            return Err(OpsError::new(errors::ILLEGAL_VALUE, "至少选择一个舵机"));
+        }
+        if angles.len() > MAX_SERVOS as usize {
+            return Err(OpsError::new(
+                errors::ILLEGAL_VALUE,
+                format!("一次最多下发 {MAX_SERVOS} 个舵机，当前 {} 个", angles.len()),
+            ));
+        }
+        // Validate the whole batch before touching the wire: a bad index or out-of-range angle
+        // must not leave the earlier servos moved.
+        let mut seen = HashSet::new();
+        for (index, angle) in angles {
+            let id = servo_param_id(*index).ok_or_else(|| {
+                OpsError::new(errors::ILLEGAL_VALUE, format!("舵机编号 {index} 超出 1–{MAX_SERVOS}"))
+            })?;
+            if !seen.insert(*index) {
+                return Err(OpsError::new(errors::ILLEGAL_VALUE, format!("舵机 {index} 重复")));
+            }
+            if !angle.is_finite() {
+                return Err(OpsError::param(errors::ILLEGAL_VALUE, &id, "角度必须是有限数值"));
+            }
+            self.check_write(&id, *angle, None)?;
+        }
+
+        let started = Instant::now();
+        let mut servos = Vec::with_capacity(angles.len());
+        for (index, angle) in angles {
+            let id = servo_param_id(*index).expect("validated above");
+            servos.push(self.write_param(&id, *angle, send, read_send).await?);
+        }
+        let applied = servos.iter().filter(|o| o.ok()).count();
+        let failed = servos.len() - applied;
+        Ok(ServoOutcome {
+            servos,
+            applied,
+            failed,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }

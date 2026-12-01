@@ -828,6 +828,37 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
                 a.host.write_group(group, values).await
             });
         }
+        "servo.set" => {
+            let Some(list) = msg.get("servos").and_then(|v| v.as_array()) else {
+                reply.bad("servo.set", "servos 必须是 [{index, angle}]");
+                return;
+            };
+            let mut angles = Vec::with_capacity(list.len());
+            for item in list {
+                let (Some(index), Some(angle)) = (
+                    item.get("index").and_then(|v| v.as_u64()),
+                    item.get("angle").and_then(|v| v.as_f64()),
+                ) else {
+                    reply.bad("servo.set", "每项必须包含 index 与 angle");
+                    return;
+                };
+                if index == 0 || index > session::MAX_SERVOS as u64 {
+                    reply.bad(
+                        "servo.set",
+                        &format!("舵机编号必须在 1–{}", session::MAX_SERVOS),
+                    );
+                    return;
+                }
+                if !angle.is_finite() {
+                    reply.bad("servo.set", "角度必须是有限数值");
+                    return;
+                }
+                angles.push((index as u8, angle));
+            }
+            spawn_host(app, reply.clone(), "servo.set", move |a| async move {
+                a.host.write_servos(angles).await
+            });
+        }
         "param.apply_diff" => {
             let Some(values) = msg.get("values").and_then(parse_value_map) else {
                 reply.bad("param.apply_diff", "values 必须是 {参数ID: 数值}");

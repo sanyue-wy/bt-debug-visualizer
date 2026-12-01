@@ -17,7 +17,8 @@ use protocol::{Frame, CMD_CALIB_DONE, CMD_TELEMETRY};
 use serde::Serialize;
 use serde_json::{json, Value as Json};
 use session::{
-    BatchOutcome, CalibReply, Client, DiffEntry, DiffKind, OpsError, ParamSet, ReadOutcome, Session, WriteOutcome,
+    BatchOutcome, CalibReply, Client, DiffEntry, DiffKind, OpsError, ParamSet, ReadOutcome, ServoOutcome,
+    Session, WriteOutcome,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,7 @@ enum HostCmd {
     ReadParam(String, oneshot::Sender<HostResult>),
     Write { id: String, value: f64, reply: oneshot::Sender<HostResult> },
     WriteGroup { group: String, values: BTreeMap<String, f64>, reply: oneshot::Sender<HostResult> },
+    WriteServos { angles: Vec<(u8, f64)>, reply: oneshot::Sender<HostResult> },
     Diff(oneshot::Sender<HostResult>),
     AdoptDevice { ids: Vec<String>, reply: oneshot::Sender<HostResult> },
     CreateSet { name: String, reply: oneshot::Sender<HostResult> },
@@ -115,6 +117,10 @@ impl HostHandle {
 
     pub async fn write_group(&self, group: String, values: BTreeMap<String, f64>) -> HostResult {
         self.ask(move |reply| HostCmd::WriteGroup { group, values, reply }).await
+    }
+
+    pub async fn write_servos(&self, angles: Vec<(u8, f64)>) -> HostResult {
+        self.ask(move |reply| HostCmd::WriteServos { angles, reply }).await
     }
 
     pub async fn diff(&self) -> HostResult {
@@ -398,6 +404,38 @@ impl Actor {
             message: outcome.message.clone(),
             elapsed_ms: outcome.elapsed_ms,
         });
+        if let Err(e) = self.persist_current() {
+            tracing::error!(target: "audit", code = e.code, "parameter set persist failed: {e}");
+            self.emit(ServerEvent::Notice {
+                code: e.code,
+                message: "参数集保存失败，本地改动可能丢失",
+                action: "检查配置目录权限与磁盘空间",
+            });
+        }
+    }
+
+    /// Servo slots are one operator action: log every slot, but persist once and do not emit
+    /// per-slot `transaction` toasts (the `servo.set` response already carries the per-slot result).
+    fn after_servos(&mut self, out: &ServoOutcome) {
+        for item in &out.servos {
+            tracing::info!(
+                target: "audit",
+                param = %item.param_id,
+                requested = item.requested,
+                readback = ?item.readback,
+                result = ?item.result,
+                code = ?item.code,
+                elapsed_ms = item.elapsed_ms,
+                "servo slot concluded"
+            );
+        }
+        tracing::info!(
+            target: "audit",
+            applied = out.applied,
+            failed = out.failed,
+            elapsed_ms = out.elapsed_ms,
+            "servo batch concluded"
+        );
         if let Err(e) = self.persist_current() {
             tracing::error!(target: "audit", code = e.code, "parameter set persist failed: {e}");
             self.emit(ServerEvent::Notice {
@@ -724,6 +762,17 @@ pub fn spawn(
                     let result = match actor.session.write_group(&group, &values, &mut s1, &mut s2).await {
                         Ok(out) => {
                             actor.after_batch(&out);
+                            Ok(json!(out))
+                        }
+                        Err(e) => Err(e),
+                    };
+                    answer!(reply, result);
+                }
+                HostCmd::WriteServos { angles, reply } => {
+                    let (mut s1, mut s2) = actor.senders();
+                    let result = match actor.session.write_servos(&angles, &mut s1, &mut s2).await {
+                        Ok(out) => {
+                            actor.after_servos(&out);
                             Ok(json!(out))
                         }
                         Err(e) => Err(e),

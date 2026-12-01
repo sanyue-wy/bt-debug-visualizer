@@ -44,7 +44,7 @@ Windows 10/11 上通过经典蓝牙 SPP（虚拟 COM 口）对小车 / 陀螺仪
 | 设备层 | `crates/device` | 七状态机（disconnected/idle/self_test/running/calibrating/sleep/fault）+ 写权限矩阵 | 状态只采信固件上报；未知状态按 `Fault` 处理并报 2006 |
 | 校验层 | `crates/validate` | 组合 pdef + device + gate 的下行校验 | 校验失败不下发，直接返回 2xxx/3xxx |
 | 门禁层 | `crates/gate` | 声明式规则（6 类），只收紧不放松 | 规则文件 CRC32 seal，手改后必须 `gate seal`，否则启动 3004 |
-| 参数定义 | `crates/pdef` | 25 项 car 参数表 + 业务类型叠加（gyro/car） | 表来自配置，代码不含型号知识（AC-04/AC-38） |
+| 参数定义 | `crates/pdef` | 33 项 car 参数表（含 8 路舵机角度槽）+ 业务类型叠加（gyro/car） | 表来自配置，代码不含型号知识（AC-04/AC-38） |
 | 存储层 | `crates/store` | 双槽参数集：主/备槽、CRC 校验、zip 导出导入 | 写坏主槽自动回退备槽；归档不写调试日志 |
 | 传输层 | `crates/transport` | SPP / Mock / Sim 三种链路，统一 `TransportEvent` | Sim 支持故障注入：去重开关、持久化重启、拒绝注入、未知通道 |
 | 错误码 | `crates/errors` | 六段式错误码表（1xxx 兼容 … 6xxx 调试），`docs/error-codes.md` 由此生成 | 唯一真源，前后端共用同一套 code |
@@ -94,7 +94,7 @@ errors ──┬─ framing ──┬─ transport ─┐
 
 | 路径 | 作用 |
 |---|---|
-| `src/views/` | 总览 / 电机 PID / 陀螺仪 / 整车 / 参数集与版本 / 日志 / 设置 |
+| `src/views/` | 总览 / 电机 PID / 陀螺仪 / 整车 / 舵机 / 参数集与版本 / 日志 / 设置 |
 | `src/api/ws.ts` | WS 客户端：`rid` 关联、指数退避重连（1 s→10 s）、关闭时拒绝未决请求 |
 | `src/api/http.ts` | 文件型接口：日志列表/导出、调试环 |
 | `src/stores/device.ts` | 唯一的 Pinia store，聚合状态、参数、遥测与事件 |
@@ -150,7 +150,7 @@ frontend/             Vue 3 + Vite + TS 骨架（已能 pnpm build），tokens.c
 backend/              Rust workspace：L1 framing、L2 protocol、transport（SPP/BLE/Mock）、device 状态机、
                       errors 错误码表、logging、pdef（含业务类型叠加）、store（双槽配置）、
                       gate（门禁规则）、validate（校验层）、bt-debugd（HTTP/WS/CLI/自检）
-config.sample/        配置目录结构样例（R7；gate/ 规则、pdef 25 项 car 表（HC-05 与 BT24 各一套）、reason/ 原因码表、telemetry/ 通道表均已 seal）
+config.sample/        配置目录结构样例（R7；gate/ 规则、pdef 33 项 car 表（含 8 路舵机槽；HC-05 与 BT24 各一套）、reason/ 原因码表、telemetry/ 通道表均已 seal）
 fixtures/             样本帧 .bin（合法/CRC 错/超长/非法 COBS/粘包/分包/垃圾前导 + 金样帧）
 docs/appendix-a-draft.md  协议附录 A **v1.2**（T3/T4/T6 + LIST/STATE/PING/HEARTBEAT/通道遥测 + 14 组金样帧 + 与 v1.1 差异）
 docs/gate-rules.md    门禁规则文件规范（T7）
@@ -168,7 +168,7 @@ scripts/check.sh      构建机自检（build/test/pnpm build；firmware 缺失�
 | 部分 | 状态 |
 |---|---|
 | 界面原型 | 已定基调，各页面可交互演示（假数据） |
-| frontend | 七个页面（总览 / 电机 PID / 陀螺仪 / 整车 / 参数集与版本 / 日志 / 设置）按原型实现；uPlot 实时曲线 + 自写 LTTB 抽稀、非法点红色覆盖；Pinia store 统一 WS 请求（`rid` 关联）与事件；阶段四新增「日志 → 后端日志」（文件列表 / 导出持久日志 / 另存调试日志 / 查看调试环）与「设置 → 运行状态」（帧率、遥测批次、最近写入/整组耗时与 R15 预算）；`pnpm build` 通过 |
+| frontend | 八个页面（总览 / 电机 PID / 陀螺仪 / 整车 / 舵机 / 参数集与版本 / 日志 / 设置）按原型实现；uPlot 实时曲线 + 自写 LTTB 抽稀、非法点红色覆盖；Pinia store 统一 WS 请求（`rid` 关联）与事件；阶段四新增「日志 → 后端日志」（文件列表 / 导出持久日志 / 另存调试日志 / 查看调试环）与「设置 → 运行状态」（帧率、遥测批次、最近写入/整组耗时与 R15 预算）；「舵机」页支持 1–8 路增减、角度滑杆/快捷值与逐路回读；`pnpm build` 通过 |
 | backend | 阶段一：L1 framing（含属性测试）、SPP/Mock transport、七状态机与写权限矩阵、错误码表、日志与脱敏、单实例 + runtime.json、R34 安全、自检、CLI、WS/HTTP 服务、字节入口。阶段二：L2 `protocol`、双槽 `store`（RawValue CRC、主备回退、zip 导出/导入）、`pdef` 业务类型叠加、`gate` 声明式门禁（6 类规则 + CRC32 seal + 只收紧叠加）、`validate` 上下行校验。阶段三：`session`（seq 关联器 + 超时重试、单项/整组下发与回读、参数集版本规则、回读差异）、`transport` 会应答的模拟固件、`host` 参数集归档与遥测聚合、WS 命令面、看门狗重连、性能设置。阶段四：CLI `read/write/replay/export-logs/debug-log/soak/seal`、日志导出与调试环接口、回放（字节 + 结构化）、`session::autotune` 扩展接口、八类异常恢复自动化测试、审计日志收口。开放问题收口：协议升 v1.2、模拟固件故障注入（去重/无去重、持久化重启、拒绝注入、未知通道）、显示表封存、8 h 压测 CSV。`cargo build` / `cargo test --workspace` / `pnpm build` 通过 |
 | 协议附录 A（L2） | **v1.2**（`docs/appendix-a-draft.md`）：LIST 单项、STATE `state+reason`、HEARTBEAT/PING `state`、通道遥测、reason/通道表、`proto_ver ≥ 0x0100` 去重；14 组金样帧逐字节比对 |
 | 完成标准（DoD） | 见 `docs/test-cases.md` §1.1（V1–V27 映射）与 §4（许可证/安全公告/可移植包/回归）；`cargo deny` 全通过，release 单 exe + dist 已在空目录实测 |
@@ -217,6 +217,17 @@ scripts/check.sh      构建机自检（build/test/pnpm build；firmware 缺失�
 > - 前端只在 `frontend/src`、`package.json`、`vite.config.ts` 比 `frontend/dist` 新时才重建，强制重建加 `-Force`。
 > - 后端跑在独立的隐藏控制台里，关闭启动器窗口不会中断采集；停止请用 `app.cmd stop`。
 
+### 舵机调试（舵机页）
+
+- 路数 1–8，可随时增减；每路对应 pdef 里的一个 RAM 参数 `SERVO1_ANGLE` … `SERVO8_ANGLE`
+  （0–270°、步进 1°、默认 90°）。路数存在 Cookie 里，换端口不丢。
+- 拖动滑杆或点 0/45/90/135/180/270 快捷键设角度，点「确定并发送」按 1→N 逐路 `SET` 并回读；
+  某一路被拒绝不会中断其余路。该批量**不**改参数集版本。
+- 「读取当前角度」逐路 `GET` 刷新显示；每路下方显示最近一次结果（生效/回读不一致/拒绝码/超时）。
+- 这是纯参数通道，没有新增命令码。固件需实现对应参数槽，未实现的槽返回 `2004`；
+  idle/未 Arm 时固件只记录目标角度、不输出 PWM，Arm 后才按门控生效。详见 `docs/firmware-notes.md` §2.1。
+- 本板当前只确认 `SERVO1`（铲斗 `TIM3_CH1/PA6`）；`SERVO2`（PA7）待接线确认，`SERVO3–8` 未接线。
+
 ### 手动分步
 
 ```bash
@@ -264,7 +275,7 @@ cargo run -p framing --example gen_fixtures
 - 前端：`pnpm install` 后如提示 ignored build scripts，执行 `pnpm approve-builds` 放行 esbuild / vue-demi。
 - 后端默认只绑定 `127.0.0.1`，端口与一次性 token 写入 `%LOCALAPPDATA%/bt-debug-visualizer/runtime.json`；
   浏览器打开启动日志里的 URL；杀掉前端不影响后端与串口链路（AC-36）。
-- T1–T7 已全部确认：T2 串口 115200/8/1/None/无流控（HC-05 需 `AT+UART=115200,0,0`，见 `docs/firmware-notes.md`），T5 为 25 项 car 参数表。附录 A 升 **v1.2**，`protocol` 与 `interop_golden` 按 14 组金样帧逐字节测试；LIST/STATE/PING/HEARTBEAT/遥测布局与去重判据已关闭（OI-01..04），剩余 `TODO(固件确认)`：reason 码含义、整车遥测单位（OI-16/17）。
+- T1–T7 已全部确认：T2 串口 115200/8/1/None/无流控（HC-05 需 `AT+UART=115200,0,0`，见 `docs/firmware-notes.md`），T5 为 33 项 car 参数表（原 25 项 + 8 路舵机角度槽）。附录 A 升 **v1.2**，`protocol` 与 `interop_golden` 按 14 组金样帧逐字节测试；LIST/STATE/PING/HEARTBEAT/遥测布局与去重判据已关闭（OI-01..04），剩余 `TODO(固件确认)`：reason 码含义、整车遥测单位（OI-16/17）。
 - 门禁规则文件由维护者直接编辑，UI/API 无修改入口；**手改后必须执行 `bt-debugd gate seal`**，否则启动时以 3004 拒绝。
 - 重新 `pnpm build` 后浏览器可能仍缓存旧 `index.html`：强刷或给 URL 加查询串（如 `&cb=2`）。
 - 后端重启会更换一次性 token，旧页面 URL 失效；从启动日志或 `runtime.json` 取新 URL。

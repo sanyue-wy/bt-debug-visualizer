@@ -14,6 +14,7 @@ import type {
   ReadOutcome,
   ReasonEntry,
   ServerEvent,
+  ServoOutcome,
   Status,
   TelemetryChannelMeta,
   WriteOutcome,
@@ -59,6 +60,7 @@ export const useDevice = defineStore('device', () => {
   const channels = ref<string[]>([])
   const busy = ref<string | null>(null)
   const lastBatch = ref<BatchOutcome | null>(null)
+  const lastServo = ref<ServoOutcome | null>(null)
   const diff = ref<DiffReport | null>(null)
   const calib = ref<{ phase: 'idle' | 'running' | 'done' | 'timeout'; result?: number; mask?: number }>({
     phase: 'idle',
@@ -373,6 +375,48 @@ export const useDevice = defineStore('device', () => {
     })
   }
 
+  /** Read one parameter (used by the servo view to refresh one slot without a full sweep). */
+  async function readParam(id: string, silent = false): Promise<number | null> {
+    const r = await request<{ id: string; value: number; illegal: boolean }>('param.read', { id }, 5000)
+    if (!r.ok) {
+      if (!silent) toast('err', `${id} 读取失败`, errText(r.error))
+      return null
+    }
+    if (status.value) {
+      status.value.values = { ...status.value.values, [id]: r.data.value }
+      if (r.data.illegal) {
+        if (!status.value.illegal.includes(id)) status.value.illegal = [...status.value.illegal, id]
+      } else {
+        status.value.illegal = status.value.illegal.filter((x) => x !== id)
+      }
+    }
+    return r.data.value
+  }
+
+  /** Servo debug batch: all visible slots go out in one action, with a per-slot result. */
+  async function sendServos(items: { index: number; angle: number }[]): Promise<ServoOutcome | null> {
+    return withBusy('servo', async () => {
+      const r = await request<ServoOutcome>('servo.set', { servos: items }, 60_000)
+      if (!r.ok) {
+        toast('err', '舵机下发失败', errText(r.error))
+        return null
+      }
+      lastServo.value = r.data
+      await refresh()
+      const firstBad = r.data.servos.find((s) => !(s.result === 'applied' && s.readbackOk))
+      if (!firstBad) {
+        toast('ok', `已下发 ${r.data.applied} 路舵机`, `${r.data.elapsedMs} ms`)
+      } else {
+        toast(
+          'err',
+          `舵机下发 ${r.data.applied}/${r.data.servos.length} 路生效`,
+          `${firstBad.paramId}：${firstBad.message}`,
+        )
+      }
+      return r.data
+    })
+  }
+
   async function diffNow(): Promise<DiffReport | null> {
     return withBusy('diff', async () => {
       const r = await request<DiffReport>('param.diff', {}, 40_000)
@@ -675,6 +719,9 @@ export const useDevice = defineStore('device', () => {
     readAll,
     writeParam,
     writeGroup,
+    sendServos,
+    lastServo,
+    readParam,
     diffNow,
     adopt,
     applyDiff,

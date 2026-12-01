@@ -109,6 +109,14 @@ export interface BatchOutcome {
   elapsedMs: number
 }
 
+/** `servo.set` result: one `WriteOutcome` per slot, in request order. */
+export interface ServoOutcome {
+  servos: WriteOutcome[]
+  applied: number
+  failed: number
+  elapsedMs: number
+}
+
 export interface ReadOutcome {
   values: Record<string, number>
   illegal: string[]
