@@ -3,6 +3,26 @@
 //! The first release ships **only the interface**: [`UnsupportedTuner`] answers every request with
 //! 2004 (unsupported). A later release can implement [`AutoTuner`] without touching the download
 //! path, the parameter-set rules or the frontend contract.
+//!
+//! ## v1.3 `MotionTuner` design notes (Wave 2 / T3)
+//!
+//! * **Pure state machine** — no transport, no I/O, no async. The host feeds `0x11` samples via
+//!   [`MotionTuner::on_telemetry`], command results via [`MotionTuner::on_result`] and time via
+//!   [`MotionTuner::on_tick`]; it executes every returned [`TuneCommand`] and persists
+//!   [`MotionTuner::fitted`] only after the operator confirms (`autotune.commit`).
+//! * **Step mode** — identification uses `0x32` `mode = 1` (speed) for both actuators: an open-loop
+//!   bump on the speed command, amplitude cycling `autotune.step_sizes`, direction alternating.
+//! * **Fitting** — first-order-plus-dead-time `K e^{-Ls} / (τ s + 1)`: `K` from the step amplitude,
+//!   `L` from the first sample past 5 % of the total change, `τ` by least squares on `-ln(1-r)`.
+//!   Only samples inside the commanded **hold window** are used (after the stop the plant decays).
+//! * **SIMC/IMC** — `λ = max(L, 0.1τ)`, `Kp = τ / (K (λ + L))`, `Ti = τ`, `Ki = Kp / Ti`, `Kd = 0`.
+//!   Chassis and lift are both derived from the same fitted `speed_loop` triple.
+//! * **`ParamFit.id`** — each loop is labelled `"speed_loop"` / `"position_loop"`; the concrete
+//!   `ParamTriple` ids are what the `WriteParam` commands carry.
+//! * **Rollback** — the tuner never invents parameter values. An abort emits `Estop` plus, *only
+//!   if* the host seeded [`MotionTuner::set_baseline`] with the read-back effective values, the
+//!   restoring `WriteParam`s (RAM only). An unseeded abort skips the rollback and says so in
+//!   [`TuneStatus::message`] so the operator confirms the loop state by hand.
 
 use crate::ops::{OpsError, Session};
 use pdef::{AutotuneActuator, ParamTriple};
@@ -185,10 +205,10 @@ pub struct MotionTuner {
     /// Wrap-corrected running encoder count (diagnostic; mm guard uses `measured` integration).
     encoder_wrapped_total: i64,
     // --- gain application bookkeeping ---
-    /// Loop constants currently in RAM (seeded at zero, i.e. "loop off").
-    applied: Vec<(String, f32)>,
-    /// Snapshot written back on abort — the gains in effect *before* the current round.
-    rollback: Vec<(String, f32)>,
+    /// Host-supplied rollback baseline: the effective loop values read back (GET) before the run.
+    /// Empty means "not seeded" — see [`MotionTuner::set_baseline`]; the tuner then aborts without
+    /// emitting any `WriteParam` rather than inventing a value.
+    baseline: Vec<(String, f32)>,
     pending_writes: usize,
 }
 
@@ -253,7 +273,6 @@ impl MotionTuner {
             }
         }
 
-        let applied = zero_gains(&cfg.speed_loop, &cfg.position_loop);
         let max_overshoot_pct =
             if cfg.max_overshoot_pct > 0.0 { cfg.max_overshoot_pct } else { DEFAULT_OVERSHOOT_PCT };
         Ok(Self {
@@ -289,8 +308,7 @@ impl MotionTuner {
             last_meas_ts: None,
             last_encoder: None,
             encoder_wrapped_total: 0,
-            rollback: applied.clone(),
-            applied,
+            baseline: Vec::new(),
             pending_writes: 0,
         })
     }
@@ -448,7 +466,8 @@ impl MotionTuner {
         }
     }
 
-    /// Operator cancel: always `Estop { reason: Cancelled }` plus the rollback writes.
+    /// Operator cancel: `Estop { reason: Cancelled }` plus the baseline rollback writes when a
+    /// baseline was seeded (see [`Self::set_baseline`]).
     pub fn cancel(&mut self) -> Vec<TuneCommand> {
         if self.aborted {
             return Vec::new();
@@ -459,6 +478,28 @@ impl MotionTuner {
     /// Gains to persist on `autotune.commit` (`saveToFlash` still decides RAM vs Flash).
     pub fn fitted(&self) -> Vec<ParamFit> {
         self.fitted.clone()
+    }
+
+    /// Seed the rollback baseline with the loop values the host read back (GET) before the run.
+    ///
+    /// Only ids that match one of the two loops' `ParamTriple` entries are kept, so the restoring
+    /// `WriteParam`s stay aligned with the ids the tuner writes. Until this is called, `cancel` and
+    /// every abort emit `Estop` **without** any `WriteParam` — the tuner never invents a value —
+    /// and note "未提供回滚基准（set_baseline）" in [`TuneStatus::message`].
+    pub fn set_baseline(&mut self, values: &[(String, f32)]) {
+        let known = [
+            &self.speed_loop.kp,
+            &self.speed_loop.ki,
+            &self.speed_loop.kd,
+            &self.position_loop.kp,
+            &self.position_loop.ki,
+            &self.position_loop.kd,
+        ];
+        self.baseline = values
+            .iter()
+            .filter(|(id, _)| known.iter().any(|k| k.as_str() == id.as_str()))
+            .cloned()
+            .collect();
     }
 
     // --- private state machine helpers ------------------------------------------------
@@ -536,8 +577,6 @@ impl MotionTuner {
             (self.position_loop.ki.clone(), ki),
             (self.position_loop.kd.clone(), 0.0),
         ];
-        self.rollback = self.applied.clone();
-        self.applied = gains.clone();
         self.pending_writes = gains.len();
         self.phase = TunePhase::Applying;
         gains.into_iter().map(|(id, value)| TuneCommand::WriteParam { id, value }).collect()
@@ -564,17 +603,26 @@ impl MotionTuner {
         self.emit_step(self.now_ms)
     }
 
-    /// Terminal abort: `Estop` first (safety), then the RAM rollback writes.
+    /// Terminal abort: `Estop` first (safety), then the RAM rollback writes — but only against a
+    /// host-seeded baseline. With no baseline we never invent a value: we skip the writes and say
+    /// so, so the operator confirms the loop state by hand.
     fn abort_run(&mut self, reason: TuneAbort, message: impl Into<String>) -> Vec<TuneCommand> {
         self.aborted = true;
         self.phase = TunePhase::Aborted;
         self.abort = Some(reason);
-        self.message = Some(message.into());
         self.pending_writes = 0;
-        let mut out = Vec::with_capacity(1 + self.rollback.len());
+        let base = message.into();
+        let mut out = Vec::with_capacity(1 + self.baseline.len());
         out.push(TuneCommand::Estop { reason });
-        for (id, value) in &self.rollback {
-            out.push(TuneCommand::WriteParam { id: id.clone(), value: *value });
+        if self.baseline.is_empty() {
+            self.message = Some(format!(
+                "{base}；未提供回滚基准（set_baseline），已跳过参数回滚，请人工确认"
+            ));
+        } else {
+            self.message = Some(base);
+            for (id, value) in &self.baseline {
+                out.push(TuneCommand::WriteParam { id: id.clone(), value: *value });
+            }
         }
         out
     }
@@ -598,14 +646,6 @@ impl MotionTuner {
 /// The single rejection code path for a bad auto-tune launch (2007).
 fn tune_refuse(message: impl Into<String>) -> OpsError {
     OpsError::new(errors::ILLEGAL_VALUE, format!("自动整定前置条件不满足：{}", message.into()))
-}
-
-/// Both loops seeded at zero — "loop off" is the safe value we roll back to before any write.
-fn zero_gains(speed: &ParamTriple, position: &ParamTriple) -> Vec<(String, f32)> {
-    [&speed.kp, &speed.ki, &speed.kd, &position.kp, &position.ki, &position.kd]
-        .into_iter()
-        .map(|id| (id.clone(), 0.0))
-        .collect()
 }
 
 /// Fit `K e^{-L s} / (τ s + 1)` to one step response. `None` when the samples cannot support a
@@ -901,6 +941,27 @@ mod tests {
         assert_eq!(unsupported().code, 2004);
     }
 
+    /// Distinct baseline values so a restore can be told apart from any computed gain.
+    fn seeded_baseline() -> Vec<(String, f32)> {
+        vec![
+            ("SPEED_KP".to_string(), 1.5),
+            ("SPEED_KI".to_string(), 0.25),
+            ("SPEED_KD".to_string(), 0.0),
+            ("POS_KP".to_string(), 3.0),
+            ("POS_KI".to_string(), 0.5),
+            ("POS_KD".to_string(), 0.0),
+        ]
+    }
+
+    fn rollback_writes(out: &[TuneCommand]) -> Vec<(String, f32)> {
+        out.iter()
+            .filter_map(|c| match c {
+                TuneCommand::WriteParam { id, value } => Some((id.clone(), *value)),
+                _ => None,
+            })
+            .collect()
+    }
+
     // ① normal convergence: the fitted Kp/Ki land in the same order of magnitude as the SIMC
     //    reference for the true plant, and the run reaches `Done` inside `max_rounds`.
     #[test]
@@ -926,24 +987,27 @@ mod tests {
         }
     }
 
-    // ② overshoot past `max_overshoot_pct` aborts immediately with rollback writes.
+    // ② overshoot past `max_overshoot_pct` aborts immediately; with a seeded baseline the rollback
+    //    writes restore exactly those read-back values.
     #[test]
     fn overshoot_aborts_and_rolls_back() {
         let prof = profile(&Spec::default());
         let mut tuner = MotionTuner::new(&prof, chassis_confirm()).unwrap();
+        let baseline = seeded_baseline();
+        tuner.set_baseline(&baseline);
         let step = tuner.on_tick(0);
         assert!(step.iter().any(|c| matches!(c, TuneCommand::MotorCtrl { mode, .. } if *mode != 0)));
 
         // measured = 250 against a 100 step ⇒ 150 % overshoot > 50 %.
         let out = tuner.on_telemetry(protocol::TELEM_CH_MOTOR, 50, &[0.0, 100.0, 250.0, 80.0, 0.0]);
         assert!(out.iter().any(|c| matches!(c, TuneCommand::Estop { reason: TuneAbort::Overshoot })));
-        let writes = out.iter().filter(|c| matches!(c, TuneCommand::WriteParam { .. })).count();
-        assert_eq!(writes, 6, "两个环路各三项参数都要回滚");
+        assert_eq!(rollback_writes(&out), baseline, "回滚写入必须等于播种基准");
         assert_eq!(tuner.status().phase, TunePhase::Aborted);
         assert_eq!(tuner.status().abort, Some(TuneAbort::Overshoot));
     }
 
-    // ③ feedback loss (no 0x11 sample within the agreed window) aborts with rollback writes.
+    // ③ feedback loss (no 0x11 sample within the agreed window) aborts; without a seeded baseline
+    //    it emits no WriteParam and explains the skip.
     #[test]
     fn feedback_loss_aborts_and_rolls_back() {
         let spec = Spec { hold_ms: 100, settle_ms: 20, ..Spec::default() };
@@ -953,8 +1017,12 @@ mod tests {
         // timeout = 100 + 20 + 1000 = 1120 ms.
         let out = tuner.on_tick(1121);
         assert!(out.iter().any(|c| matches!(c, TuneCommand::Estop { reason: TuneAbort::FeedbackLost })));
-        assert!(out.iter().any(|c| matches!(c, TuneCommand::WriteParam { .. })));
+        assert!(
+            !out.iter().any(|c| matches!(c, TuneCommand::WriteParam { .. })),
+            "未播种基准时不得凭空回滚参数"
+        );
         assert_eq!(tuner.status().abort, Some(TuneAbort::FeedbackLost));
+        assert!(tuner.status().message.is_some());
     }
 
     // ④ lift travel reaching the soft limit aborts immediately (lift compiles both guards).
@@ -984,7 +1052,7 @@ mod tests {
             }
         }
         assert!(abort.iter().any(|c| matches!(c, TuneCommand::Estop { reason: TuneAbort::SoftLimit })));
-        assert!(abort.iter().any(|c| matches!(c, TuneCommand::WriteParam { .. })));
+        assert!(!abort.iter().any(|c| matches!(c, TuneCommand::WriteParam { .. })));
         assert_eq!(tuner.status().abort, Some(TuneAbort::SoftLimit));
     }
 
@@ -1052,14 +1120,33 @@ mod tests {
         assert!(rig.targets[1] < 0.0, "第二个阶跃应为反方向，实得 {}", rig.targets[1]);
     }
 
+    // ⑦ abort with a seeded baseline restores exactly the read-back values (no invented gains).
     #[test]
-    fn cancel_emits_estop_cancelled_and_rollback() {
+    fn rollback_restores_seeded_baseline() {
+        let prof = profile(&Spec::default());
+        let mut tuner = MotionTuner::new(&prof, chassis_confirm()).unwrap();
+        let baseline = seeded_baseline();
+        tuner.set_baseline(&baseline);
+        let _ = tuner.on_tick(0);
+        let out = tuner.cancel();
+        assert!(out.iter().any(|c| matches!(c, TuneCommand::Estop { reason: TuneAbort::Cancelled })));
+        assert_eq!(rollback_writes(&out), baseline, "回滚值必须等于播种的基线值");
+        assert_eq!(tuner.status().phase, TunePhase::Aborted);
+    }
+
+    // ⑧ abort with no seeded baseline emits no WriteParam and explains the skip in `message`.
+    #[test]
+    fn abort_without_baseline_skips_rollback_and_explains() {
         let prof = profile(&Spec::default());
         let mut tuner = MotionTuner::new(&prof, chassis_confirm()).unwrap();
         let _ = tuner.on_tick(0);
         let out = tuner.cancel();
         assert!(out.iter().any(|c| matches!(c, TuneCommand::Estop { reason: TuneAbort::Cancelled })));
-        assert!(out.iter().any(|c| matches!(c, TuneCommand::WriteParam { .. })));
-        assert_eq!(tuner.status().phase, TunePhase::Aborted);
+        assert!(
+            !out.iter().any(|c| matches!(c, TuneCommand::WriteParam { .. })),
+            "未提供基线时绝不凭空写入回滚值"
+        );
+        let msg = tuner.status().message.expect("必须给出跳过回滚的说明");
+        assert!(msg.contains("set_baseline"), "message 应说明未提供回滚基准：{msg}");
     }
 }
