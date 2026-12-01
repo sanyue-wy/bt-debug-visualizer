@@ -13,7 +13,10 @@ pub mod ops;
 pub mod paramset;
 
 pub use assoc::{Client, ClientError, Disposition, RequestClass, RetryPolicy};
-pub use autotune::{AutoTuner, TuneRequest, TuneStep, UnsupportedTuner};
+pub use autotune::{
+    AutoTuner, MotionTuner, ParamFit, TuneAbort, TuneCommand, TuneConfirm, TunePhase, TuneRequest, TuneStatus,
+    TuneStep, UnsupportedTuner,
+};
 pub use ops::{
     servo_param_id, BatchOutcome, CalibReply, HelloReport, OpsError, ReadOutcome, ServoOutcome,
     Session, WriteOutcome, MAX_SERVOS,
