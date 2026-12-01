@@ -45,7 +45,7 @@
 
 | 请求 | 参数 | 返回 `data` | 语义 / 归属 |
 | :--- | :--- | :--- | :--- |
-| `estop` | `{}` | `ActionView`（`cmd = 49`） | **幂等安全指令**：插队发送、清空排队中的运动帧、`100 ms` 未应答重发，最多 5 次；即使全程无应答也返回 `ok: true`、`unconfirmed: true`。T2 |
+| `estop` | `{}` | `ActionView`（`cmd = 49`） | **幂等安全指令**：插队发送、清空排队中的运动帧、`100 ms` 未应答重发，最多 5 次；即使全程无应答也返回 `ok: true`、`unconfirmed: true`（`session` 层对无应答返回 `ok = false` + `unconfirmed = true`，**由宿主/WS 层对 ESTOP 特判渲染**——UI 语义是「已发出」，不是「已确认」）。T2 |
 | `motor.ctrl` | `{motorId, mode, target, timeoutMs}` | `ActionView` | `0x32`；`timeoutMs = 0` 表示一直执行到停止指令/看门狗。非幂等。T2 |
 | `servo.ctrl` | `{servoId, angleDeg, durationMs}` | `ActionView`（含 `clampedDeg`） | `0x33`；前端必须采用 `clampedDeg`（固件安全钳位后的值），滑块用 30–50 ms Latest-Wins。非幂等。T2 |
 | `chassis.move` | `{mode, value, speed, timeoutMs}` | `ActionView` | `0x34`；`mode` 0 停 / 1 前后(mm) / 2 原地转(deg) / 3 横移（差速底盘回 `1`）。非幂等。T2 |
@@ -95,7 +95,10 @@
 ## 4. 十条铁律（Wave 2/3 必须逐条满足）
 
 1. **能力位门禁在唯一发送点**：任何 `0x31..0x34` 发出前必须通过 `protocol::caps_allow(hello_caps, cmd)`
-   （`session::Session::supports()`）；`caps = 0`（v1.2 或畸形尾部）时一律拒绝并回 `2008`/`3002`。
+   （`session::Session::supports()`）；`caps = 0`（v1.2 或畸形尾部）时一律拒绝并回 **`2004`**
+   （`REJECT_UNSUPPORTED_PARAM`）。`2004` 是既有码中唯一语义贴近「固件未声明该能力」者；
+   `2008` 是「参数元数据表不合法」、`3002` 是「违背门禁规则」，两者均**不**表示缺能力位。
+   本条于 Wave 3 修正（Wave 2 T2 按 `2004` 实现，已在 `docs/VISUALIZER_PLATFORM_REPORT.md` 记录）。
    能力位**只来自 HELLO 协商结果**，不得来自 Profile 文件、不得来自 UI 勾选。
 2. **非幂等控制**：`0x32..0x34` 走 `RequestClass::Action` + `max_attempts = 1`，
    ACK 超时取 `profile.action_timeout_ms`（默认 `250 ms`，不写死常量）；
