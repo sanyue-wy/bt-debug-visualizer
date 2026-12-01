@@ -27,11 +27,26 @@ pub struct ReasonTable {
 }
 
 impl ReasonTable {
+    /// Load `reason/<model>.json`, falling back to `reason/generic.json` (v1.3 §5.2.1: the
+    /// generic table carries the new `0x08/0x10/0x11/0x12` codes that a v1.2 module table
+    /// does not list), then to `0xNN` labels.
     pub fn load(config_dir: &Path, model: &str) -> Self {
         let path = config_dir.join("reason").join(format!("{model}.json"));
-        let Ok((payload, _)) = store::load_sealed(&path) else {
-            tracing::info!(target: "audit", path = %path.display(), "reason table not loaded; using 0xNN labels");
-            return Self::default();
+        let payload = match store::load_sealed(&path) {
+            Ok((payload, _)) => payload,
+            Err(_) => {
+                let generic = config_dir.join("reason").join("generic.json");
+                match store::load_sealed(&generic) {
+                    Ok((payload, _)) => {
+                        tracing::info!(target: "audit", path = %generic.display(), "reason table: generic fallback");
+                        payload
+                    }
+                    Err(_) => {
+                        tracing::info!(target: "audit", path = %path.display(), "reason table not loaded; using 0xNN labels");
+                        return Self::default();
+                    }
+                }
+            }
         };
         let entries = payload
             .get("reasons")

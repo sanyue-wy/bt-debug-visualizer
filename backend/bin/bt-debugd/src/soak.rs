@@ -137,7 +137,7 @@ pub async fn run(
         // Enums/bools only accept their declared values, so they stay at the default.
         let value = match dtype {
             pdef::DType::Enum | pdef::DType::Bool => *default,
-            _ if iterations % 2 == 0 => *default,
+            _ if iterations.is_multiple_of(2) => *default,
             _ => {
                 let mid = (min + max) / 2.0;
                 if *step > 0.0 {

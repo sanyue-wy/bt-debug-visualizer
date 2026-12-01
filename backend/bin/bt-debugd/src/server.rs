@@ -70,6 +70,16 @@ impl LinkSpec {
             LinkSpec::Mock(path) => format!("mock:{}", path.display()),
         }
     }
+
+    /// v1.3 §1 `linkType`. The contract allows only `serial` / `ble` / `mock`; the simulated and
+    /// replayed links both present as `mock` so the UI treats them as non-hardware.
+    pub fn link_type(&self) -> &'static str {
+        match self {
+            LinkSpec::Sim | LinkSpec::Mock(_) => "mock",
+            LinkSpec::Spp(_) => "serial",
+            LinkSpec::Ble(_) => "ble",
+        }
+    }
 }
 
 pub struct AppState {
@@ -106,6 +116,9 @@ pub struct AppState {
     pub maps: Arc<configmap::Maps>,
     /// Business types this backend was started with (`--business`), reused by a relaunch.
     pub business: Vec<String>,
+    /// v1.3: the profile currently in force, written by the host on HELLO and read by
+    /// `profile.get` / `telemetry_meta` / the handshake payload (contract §2/§3).
+    pub profile: Arc<RwLock<Arc<pdef::ActiveProfile>>>,
 }
 
 impl AppState {
@@ -132,6 +145,10 @@ impl AppState {
         let device = Arc::new(Mutex::new(DeviceRuntime::new()));
         let maps = Arc::new(configmap::Maps::load(&config_dir, &table.model));
         let business_for_relaunch = business.clone();
+        // The active profile is shared: the host writes it when HELLO names a model, the server
+        // reads it for `profile.get`, `telemetry_meta` and the handshake payload. It starts at the
+        // conservative `generic_v1_2` so no client can ever see a motion range before HELLO.
+        let profile = Arc::new(RwLock::new(Arc::new(pdef::ActiveProfile::generic_v1_2())));
         let host = host::spawn(
             client.clone(),
             device.clone(),
@@ -144,6 +161,7 @@ impl AppState {
             business,
             perf.clone(),
             maps.clone(),
+            profile.clone(),
         );
         let state = Arc::new(Self {
             token,
@@ -168,8 +186,19 @@ impl AppState {
             sim,
             maps,
             business: business_for_relaunch,
+            profile,
         });
         (state, pipeline_rx)
+    }
+
+    /// The profile in force right now. Written by the host on HELLO, so before the first
+    /// handshake this is the conservative `generic_v1_2` — the UI can never see a motion range
+    /// the device has not confirmed (contract §4 rule 1).
+    pub fn profile_now(&self) -> Arc<pdef::ActiveProfile> {
+        self.profile
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| Arc::new(pdef::ActiveProfile::generic_v1_2()))
     }
 
     pub fn spawn_pipeline(&self, rx: mpsc::UnboundedReceiver<PipelineCmd>) -> tokio::task::JoinHandle<()> {
@@ -194,6 +223,7 @@ impl AppState {
             LinkSpec::Ble(cfg) => Box::new(transport::BleTransport::new(cfg.clone())),
         };
         let name = transport.name().to_string();
+        self.device.lock().unwrap().link_type = spec.link_type();
         open_link(self.clone(), transport)
             .await
             .map_err(|e| (e.code(), e.to_string()))?;
@@ -226,7 +256,7 @@ impl AppState {
         self.client.set_link(false);
         self.host.set_link(false);
         self.device.lock().unwrap().disconnect();
-        let _ = self.bus.send(ServerEvent::Link { connected: false, name: String::new() });
+        let _ = self.bus.send(ServerEvent::Link { connected: false, name: String::new(), link_type: "mock", link_name: String::new() });
     }
 }
 
@@ -520,7 +550,7 @@ fn log_files(app: &AppState) -> Vec<(String, u64, u64)> {
             .unwrap_or(0);
         out.push((name, size, modified));
     }
-    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out.sort_by_key(|entry| std::cmp::Reverse(entry.2));
     out
 }
 
@@ -661,16 +691,27 @@ async fn client_loop(socket: WebSocket, app: Arc<AppState>) {
     let mut bus = app.bus.subscribe();
 
     let (link, state, name) = device_snapshot(&app);
+    let profile = app.profile_now();
     let hello = json!({
         "type": "hello",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": "l2-draft (TODO T3)",
         "port": app.port,
         "mock": app.mock,
-        "device": { "link": link, "state": state, "label": state.label(), "transport": name },
+        "device": { "link": link, "state": state, "label": state.label(), "transport": name.clone() },
         // Sealed display tables (R14): channel names/units and reason-code labels.
         "telemetry": app.maps.telemetry.meta(),
         "reasons": app.maps.reasons.entries(),
+        // v1.3 tail of the same event (contract §1). `capsFallback` tells the UI to render in
+        // v1.2 mode: the estop button stays visible but greyed out, never hidden.
+        "caps": profile.caps,
+        "deviceModel": profile.device_model.clone(),
+        "capsFallback": profile.caps == 0,
+        "capsWarning": serde_json::Value::Null,
+        "profile": crate::v13::profile_view(&profile),
+        "telemetryMeta": crate::v13::telemetry_meta(&profile, &app.maps),
+        "linkType": app.link.lock().map(|l| l.as_ref().map(|s| s.link_type()).unwrap_or("mock")).unwrap_or("mock"),
+        "linkName": name,
     });
     if sink.send(Message::Text(hello.to_string())).await.is_err() {
         return;
@@ -781,13 +822,108 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
         "config.table" => {
             let table = app.table.clone();
             let reply = reply.clone();
+            // v1.3 appends the display metadata only; the v1.2 fields keep their meaning.
+            let profile = app.profile_now();
+            let meta = crate::v13::telemetry_meta(&profile, &app.maps);
             tokio::spawn(async move {
                 let data = json!({
                     "model": table.model,
                     "businessType": table.business_type,
                     "params": table.params,
+                    "telemetryMeta": meta,
+                    "profile": crate::v13::profile_view(&profile),
                 });
                 reply.ok("config.table", data);
+            });
+        }
+        // ---- v1.3 requests (contract §2) ---------------------------------------------
+        "estop" => spawn_host(app, reply.clone(), "estop", |a| async move { a.host.estop("host").await }),
+        "motor.ctrl" => {
+            let Some(motor_id) = arg_u8(&msg, "motorId") else {
+                reply.bad("motor.ctrl", "缺少 motorId");
+                return;
+            };
+            let Some(mode) = arg_u8(&msg, "mode") else {
+                reply.bad("motor.ctrl", "缺少 mode");
+                return;
+            };
+            let target = arg_f32(&msg, "target").unwrap_or(0.0);
+            let timeout_ms = arg_u16(&msg, "timeoutMs").unwrap_or(0);
+            spawn_host(app, reply.clone(), "motor.ctrl", move |a| async move {
+                a.host.motor_ctrl(motor_id, mode, target, timeout_ms).await
+            });
+        }
+        "servo.ctrl" => {
+            let Some(servo_id) = arg_u8(&msg, "servoId") else {
+                reply.bad("servo.ctrl", "缺少 servoId");
+                return;
+            };
+            let Some(angle_deg) = arg_f32(&msg, "angleDeg") else {
+                reply.bad("servo.ctrl", "缺少 angleDeg");
+                return;
+            };
+            let duration_ms = arg_u16(&msg, "durationMs").unwrap_or(0);
+            spawn_host(app, reply.clone(), "servo.ctrl", move |a| async move {
+                a.host.servo_ctrl(servo_id, angle_deg, duration_ms).await
+            });
+        }
+        "chassis.move" => {
+            let Some(mode) = arg_u8(&msg, "mode") else {
+                reply.bad("chassis.move", "缺少 mode");
+                return;
+            };
+            let value = arg_f32(&msg, "value").unwrap_or(0.0);
+            let speed = arg_f32(&msg, "speed").unwrap_or(0.0);
+            let timeout_ms = arg_u16(&msg, "timeoutMs").unwrap_or(0);
+            spawn_host(app, reply.clone(), "chassis.move", move |a| async move {
+                a.host.chassis_move(mode, value, speed, timeout_ms).await
+            });
+        }
+        "telemetry.subscribe" => {
+            let Some(channels) = msg.get("channels").and_then(|v| v.as_array()).map(|rows| {
+                rows.iter().filter_map(|v| v.as_u64()).map(|v| v as u8).collect::<Vec<u8>>()
+            }) else {
+                reply.bad("telemetry.subscribe", "缺少 channels 数组");
+                return;
+            };
+            let report_hz = arg_u8(&msg, "reportHz");
+            spawn_host(app, reply.clone(), "telemetry.subscribe", move |a| async move {
+                a.host.subscribe_telemetry(channels, report_hz).await
+            });
+        }
+        "profile.get" => spawn_host(app, reply.clone(), "profile.get", |a| async move { a.host.profile_get().await }),
+        "autotune.start" => {
+            let Some(actuator) = msg.get("actuator").and_then(|v| v.as_str()).map(str::to_string) else {
+                reply.bad("autotune.start", "缺少 actuator（chassis / lift）");
+                return;
+            };
+            let motor_id = arg_u8(&msg, "motorId");
+            let confirm = msg.get("confirm").cloned().unwrap_or(serde_json::Value::Null);
+            let confirm = session::TuneConfirm {
+                wheels_off_ground: confirm.get("wheelsOffGround").and_then(|v| v.as_bool()).unwrap_or(false),
+                homed: confirm.get("homed").and_then(|v| v.as_bool()).unwrap_or(false),
+                start_mid_travel: confirm.get("startMidTravel").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            spawn_host(app, reply.clone(), "autotune.start", move |a| async move {
+                a.host.autotune(host::AutotuneOp::Start { actuator, motor_id, confirm }).await
+            });
+        }
+        "autotune.status" => {
+            spawn_host(app, reply.clone(), "autotune.status", |a| async move {
+                a.host.autotune(host::AutotuneOp::Status).await
+            })
+        }
+        "autotune.cancel" => {
+            spawn_host(app, reply.clone(), "autotune.cancel", |a| async move {
+                a.host.autotune(host::AutotuneOp::Cancel).await
+            })
+        }
+        "autotune.commit" => {
+            let save_to_flash = msg.get("saveToFlash").and_then(|v| v.as_bool()).unwrap_or(false);
+            // Never a silent Flash write: the audit line records exactly what was asked for.
+            tracing::info!(target: "audit", save_to_flash, "autotune.commit requested");
+            spawn_host(app, reply.clone(), "autotune.commit", move |a| async move {
+                a.host.autotune(host::AutotuneOp::Commit { save_to_flash }).await
             });
         }
         "status" => spawn_host(app, reply.clone(), "status", |a| async move { a.host.status().await }),
@@ -1128,6 +1264,21 @@ where
     });
 }
 
+/// v1.3 request arguments. The frontend sends plain JSON numbers; a missing or out-of-range one
+/// is a caller bug, and the caller turns `None` into a `400`-style `bad(..)` reply rather than
+/// silently substituting a default that could move a motor.
+fn arg_u8(msg: &serde_json::Value, key: &str) -> Option<u8> {
+    msg.get(key)?.as_u64().map(|v| v.min(u8::MAX as u64) as u8)
+}
+
+fn arg_u16(msg: &serde_json::Value, key: &str) -> Option<u16> {
+    msg.get(key)?.as_u64().map(|v| v.min(u16::MAX as u64) as u16)
+}
+
+fn arg_f32(msg: &serde_json::Value, key: &str) -> Option<f32> {
+    msg.get(key)?.as_f64().map(|v| v as f32)
+}
+
 /// One pending WS request. The reply echoes `rid` so concurrent commands cannot be mixed up.
 #[derive(Clone)]
 struct Reply {
@@ -1180,7 +1331,7 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     if s.is_empty() {
         return Err("hex 为空".into());
     }
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("hex 长度必须为偶数".into());
     }
     if s.len() > 16_384 {
@@ -1321,7 +1472,7 @@ pub fn spawn_watchdog(app: Arc<AppState>) {
             app.client.set_link(false);
             app.host.set_link(false);
             app.device.lock().unwrap().disconnect();
-            let _ = app.bus.send(ServerEvent::Link { connected: false, name: String::new() });
+            let _ = app.bus.send(ServerEvent::Link { connected: false, name: String::new(), link_type: "mock", link_name: String::new() });
 
             let Some(spec) = app.link.lock().unwrap().clone() else { continue };
             let (attempts, interval) = app

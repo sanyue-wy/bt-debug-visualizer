@@ -36,7 +36,14 @@ pub enum PipelineCmd {
 pub enum ServerEvent {
     Frame { dir: &'static str, hex: String, len: usize },
     FrameError { code: u16, message: &'static str, action: &'static str },
-    Link { connected: bool, name: String },
+    /// v1.2 keeps `name`; v1.3 §1 appends `linkType` (`serial`/`ble`/`mock`) and `linkName` so the
+    /// frontend never guesses the link kind (contract §1, "只允许追加字段").
+    Link {
+        connected: bool,
+        name: String,
+        link_type: &'static str,
+        link_name: String,
+    },
     DeviceState { state: DeviceState, label: &'static str },
     /// STATE frame's reason byte + its display label from `config/reason/<model>.json`
     /// (appendix A v1.2 §5.2.1). Unknown codes show `原因码 0xNN` and are not errors.
@@ -70,6 +77,20 @@ pub enum ServerEvent {
     },
     /// Calibration finished push or the 10 s timeout guard.
     Calib { result: u8, mask: u8, timed_out: bool },
+
+    // -- v1.3 events (contract §3). Payloads are built by the host in one place so the frozen
+    // JSON shapes (`ActionView`, latency, estop, profile, telemetry_meta) live together.
+    /// `action` — final outcome of any `0x31..0x34`, including an estop the UI did not send.
+    Action { #[serde(flatten)] view: serde_json::Value },
+    /// `latency` — top-bar three-segment latency + pure PING RTT.
+    Latency { #[serde(flatten)] view: serde_json::Value },
+    /// `estop` — `source` is `host` (we sent it) or `device` (derived from a STATE push).
+    #[serde(rename = "estop")]
+    EstopEvent { #[serde(flatten)] view: serde_json::Value },
+    /// `profile` — the active profile changed (reconnect reported a different model).
+    Profile { #[serde(flatten)] view: serde_json::Value },
+    /// `telemetry_meta` — display metadata for the active telemetry channels.
+    TelemetryMeta { #[serde(flatten)] view: serde_json::Value },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -178,10 +199,10 @@ pub async fn run(
                 let _ = bus.send(ServerEvent::Reset);
             }
             PipelineCmd::Link(event) => {
-                let (connected, name, state) = {
+                let (connected, name, state, link_type) = {
                     let mut rt = device.lock().unwrap();
                     rt.on_link_event(&event);
-                    (rt.link_connected, rt.link_name.clone(), rt.sm.state())
+                    (rt.link_connected, rt.link_name.clone(), rt.sm.state(), rt.link_type)
                 };
                 match &event {
                     TransportEvent::Connected => tracing::info!(target: "audit", link = %name, "transport connected"),
@@ -195,7 +216,7 @@ pub async fn run(
                 }
                 client.set_link(connected);
                 host.set_link(connected);
-                let _ = bus.send(ServerEvent::Link { connected, name });
+                let _ = bus.send(ServerEvent::Link { connected, link_name: name.clone(), name, link_type });
                 let _ = bus.send(ServerEvent::DeviceState { state, label: state.label() });
             }
         }

@@ -13,12 +13,13 @@ use crate::settings::Performance;
 use device::DeviceState;
 use gate::Gate;
 use pdef::ModelTable;
-use protocol::{Frame, CMD_CALIB_DONE, CMD_TELEMETRY};
+use protocol::{Frame, CMD_CALIB_DONE, CMD_ESTOP, CMD_TELEMETRY};
+use pdef::ActiveProfile;
 use serde::Serialize;
 use serde_json::{json, Value as Json};
 use session::{
-    BatchOutcome, CalibReply, Client, DiffEntry, DiffKind, OpsError, ParamSet, ReadOutcome, ServoOutcome,
-    Session, WriteOutcome,
+    ActionOutcome, BatchOutcome, CalibReply, Client, DiffEntry, DiffKind, MotionTuner, OpsError, ParamSet,
+    ReadOutcome, ServoOutcome, Session, TuneCommand, TuneConfirm, TunePhase, WriteOutcome,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,35 @@ enum HostCmd {
     LinkUp(bool),
     FlushTelemetry,
     Tick,
+
+    // -- v1.3 actions (contract §2). Every one of them runs on this actor thread, so a motion
+    // command can never overlap another device request, and the capability gate at the single
+    // send point (`Session::supports`) is consulted in exactly one place.
+    Estop { source: &'static str, reply: oneshot::Sender<HostResult> },
+    MotorCtrl { motor_id: u8, mode: u8, target: f32, timeout_ms: u16, reply: oneshot::Sender<HostResult> },
+    ServoCtrl { servo_id: u8, angle_deg: f32, duration_ms: u16, reply: oneshot::Sender<HostResult> },
+    ChassisMove { mode: u8, value: f32, speed: f32, timeout_ms: u16, reply: oneshot::Sender<HostResult> },
+    SubscribeTelemetry { channels: Vec<u8>, report_hz: Option<u8>, reply: oneshot::Sender<HostResult> },
+    ProfileGet(oneshot::Sender<HostResult>),
+    Autotune { op: AutotuneOp, reply: oneshot::Sender<HostResult> },
+}
+
+/// The four `autotune.*` requests (contract §2).
+pub enum AutotuneOp {
+    Start { actuator: String, motor_id: Option<u8>, confirm: TuneConfirm },
+    Status,
+    Cancel,
+    Commit { save_to_flash: bool },
+}
+
+/// One live auto-tune run. The tuner is a pure state machine (Wave 1 lock): the actor feeds it
+/// telemetry and action results, then executes the [`TuneCommand`]s it hands back.
+struct AutoRun {
+    run_id: u32,
+    tuner: MotionTuner,
+    /// Commands produced by the last input, drained by [`Actor::pump_autotune`]. The rollback
+    /// baseline lives inside the tuner (`set_baseline`), so this struct only carries the queue.
+    pending: Vec<TuneCommand>,
 }
 
 /// Cloneable handle used by the server, pipeline and watchdog.
@@ -163,6 +193,38 @@ impl HostHandle {
         let _ = self.tx.send(HostCmd::Push(frame));
     }
 
+    // -- v1.3 actions (contract §2) ---------------------------------------------------------
+
+    /// `estop` is idempotent and always answers `ok` once the frame went out; `source` records
+    /// whether the operator or a safety path asked for it (`host` / `device` / `watchdog`).
+    pub async fn estop(&self, source: &'static str) -> HostResult {
+        self.ask(move |reply| HostCmd::Estop { source, reply }).await
+    }
+
+    pub async fn motor_ctrl(&self, motor_id: u8, mode: u8, target: f32, timeout_ms: u16) -> HostResult {
+        self.ask(move |reply| HostCmd::MotorCtrl { motor_id, mode, target, timeout_ms, reply }).await
+    }
+
+    pub async fn servo_ctrl(&self, servo_id: u8, angle_deg: f32, duration_ms: u16) -> HostResult {
+        self.ask(move |reply| HostCmd::ServoCtrl { servo_id, angle_deg, duration_ms, reply }).await
+    }
+
+    pub async fn chassis_move(&self, mode: u8, value: f32, speed: f32, timeout_ms: u16) -> HostResult {
+        self.ask(move |reply| HostCmd::ChassisMove { mode, value, speed, timeout_ms, reply }).await
+    }
+
+    pub async fn subscribe_telemetry(&self, channels: Vec<u8>, report_hz: Option<u8>) -> HostResult {
+        self.ask(move |reply| HostCmd::SubscribeTelemetry { channels, report_hz, reply }).await
+    }
+
+    pub async fn profile_get(&self) -> HostResult {
+        self.ask(HostCmd::ProfileGet).await
+    }
+
+    pub async fn autotune(&self, op: AutotuneOp) -> HostResult {
+        self.ask(move |reply| HostCmd::Autotune { op, reply }).await
+    }
+
     pub fn set_link(&self, up: bool) {
         self.link_up.store(up, Ordering::Relaxed);
         let _ = self.tx.send(HostCmd::LinkUp(up));
@@ -202,16 +264,29 @@ struct Actor {
     last_state: DeviceState,
     calib_deadline: Option<(Instant, u8)>,
     maps: Arc<Maps>,
+    /// The profile currently in force, shared with the server so `profile.get` and the `hello`
+    /// payload never disagree with the limits the session is actually applying.
+    profile: Arc<RwLock<Arc<ActiveProfile>>>,
+    /// The live auto-tune run, if any (one at a time — contract §2 `runId`).
+    autotune: Option<AutoRun>,
+    /// Monotonic `runId` source.
+    autotune_seq: u32,
 }
 
+/// A write half: raw L2 bytes in, transport error out. Boxed so the type stays readable — the
+/// tuple of two opaque closure types tripped `type_complexity` at every call site.
+type WireSender = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
+
 impl Actor {
-    fn senders(&self) -> (impl FnMut(&[u8]) -> Result<(), String>, impl FnMut(&[u8]) -> Result<(), String>) {
+    /// The two independent write halves one request pair needs (one for the frame, one for the
+    /// read-back).
+    fn senders(&self) -> (WireSender, WireSender) {
         let a = self.device.clone();
         let b = self.device.clone();
         let ma = self.metrics.clone();
         let mb = self.metrics.clone();
         (
-            move |w: &[u8]| {
+            Box::new(move |w: &[u8]| {
                 tracing::debug!(target: "wire", dir = "tx", hex = %hex(w), len = w.len(), "frame");
                 let out = a.lock().unwrap().write(w).map_err(|e| e.to_string());
                 // Count only bytes that actually reached the link, so `/metrics` (AC-23) shows
@@ -220,15 +295,15 @@ impl Actor {
                     Metrics::inc(&ma.bytes_tx, w.len() as u64);
                 }
                 out
-            },
-            move |w: &[u8]| {
+            }) as WireSender,
+            Box::new(move |w: &[u8]| {
                 tracing::debug!(target: "wire", dir = "tx", hex = %hex(w), len = w.len(), "frame");
                 let out = b.lock().unwrap().write(w).map_err(|e| e.to_string());
                 if out.is_ok() {
                     Metrics::inc(&mb.bytes_tx, w.len() as u64);
                 }
                 out
-            },
+            }) as WireSender,
         )
     }
 
@@ -238,6 +313,268 @@ impl Actor {
 
     fn emit(&self, event: ServerEvent) {
         let _ = self.bus.send(event);
+    }
+
+    /// The `0x31` write path (contract §4 rule 3): highest priority at the transport, so an estop
+    /// never waits behind queued motion frames.
+    fn estop_sender(&self) -> impl FnMut(&[u8]) -> Result<(), String> {
+        let dev = self.device.clone();
+        let metrics = self.metrics.clone();
+        move |w: &[u8]| {
+            tracing::debug!(target: "wire", dir = "tx", estop = true, hex = %hex(w), len = w.len(), "frame");
+            let out = dev.lock().unwrap().write_estop(w).map_err(|e| e.to_string());
+            if out.is_ok() {
+                Metrics::inc(&metrics.bytes_tx, w.len() as u64);
+            }
+            out
+        }
+    }
+
+    /// Publish the profile for the model the device just reported.
+    ///
+    /// `ActiveProfile::load_for` is the single fallback decision (missing / unsealed / tampered /
+    /// unsafe model name ⇒ `generic_v1_2`): the host never guesses a motion range, and the
+    /// session — which reads `action_timeout_ms` and the limits from this value — never disagrees
+    /// with what `profile.get` reports.
+    fn adopt_profile(&mut self, device_model: &str) -> (Arc<ActiveProfile>, Option<String>) {
+        let (profile, fallback) = ActiveProfile::load_for(&self.config_dir, device_model);
+        let warning = fallback.as_ref().map(|e| e.to_string());
+        match &warning {
+            Some(reason) => tracing::warn!(
+                target: "audit",
+                model = %device_model,
+                "profile not usable; falling back to generic_v1_2: {reason}"
+            ),
+            None => tracing::info!(target: "audit", model = %device_model, "profile loaded"),
+        }
+        let profile = Arc::new(profile);
+        self.session.profile = (*profile).clone();
+        if let Ok(mut slot) = self.profile.write() {
+            *slot = profile.clone();
+        }
+        (profile, warning)
+    }
+
+    /// Audit, broadcast and render one `0x31..0x34` outcome (contract §2/§3).
+    ///
+    /// ESTOP is the one special case: the contract promises `ok: true` as soon as the frame went
+    /// out (the UI must show "已发送", never a red failure for a stop that may well have landed),
+    /// so the session's `unconfirmed` outcome is rendered as success here — at the WS layer, where
+    /// the promise is made — while `unconfirmed` still travels in the payload.
+    fn finish_action(
+        &mut self,
+        source: &'static str,
+        cmd: u8,
+        result: Result<ActionOutcome, OpsError>,
+    ) -> HostResult {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(target: "audit", cmd = format_args!("0x{cmd:02X}"), code = e.code, "action refused: {}", e.message);
+                return Err(e);
+            }
+        };
+        tracing::info!(
+            target: "audit",
+            cmd = format_args!("0x{cmd:02X}"),
+            seq = outcome.seq,
+            result = outcome.result,
+            attempts = outcome.attempts,
+            unconfirmed = outcome.unconfirmed,
+            "action outcome"
+        );
+        let mut view = crate::v13::action_view(&outcome);
+        if cmd == CMD_ESTOP {
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("source".into(), json!(source));
+            }
+        }
+        self.emit(ServerEvent::Action { view: view.clone() });
+        self.emit(ServerEvent::Latency {
+            view: json!({
+                "cmd": outcome.cmd,
+                "pingRttMs": outcome.latency.ping_rtt_ms,
+                "sentToAckMs": outcome.latency.sent_to_ack_ms,
+                "ackToMotionMs": outcome.latency.ack_to_motion_ms,
+                "sentToMotionMs": outcome.latency.sent_to_motion_ms,
+            }),
+        });
+        if cmd == CMD_ESTOP {
+            let reason = protocol::REASON_HOST_ESTOP;
+            let label = self.maps.reasons.label(reason);
+            self.emit(ServerEvent::EstopEvent { view: crate::v13::estop_view("host", reason, &label) });
+        }
+        Ok(view)
+    }
+
+    /// Values the tuner must be able to restore (`MotionTuner::set_baseline`): the RAM value of
+    /// every loop constant named by the profile. A missing value is simply left out — the tuner's
+    /// contract is that it never invents a number (T3).
+    fn tune_baseline(&self) -> Vec<(String, f32)> {
+        let autotune = &self.session.profile.autotune;
+        let mut out = Vec::new();
+        for triple in [&autotune.speed_loop, &autotune.position_loop] {
+            for id in [&triple.kp, &triple.ki, &triple.kd] {
+                if id.is_empty() {
+                    continue;
+                }
+                if let Some(value) = self.session.values.get(id) {
+                    out.push((id.clone(), *value as f32));
+                }
+            }
+        }
+        out
+    }
+
+    /// Execute one command the tuner asked for; `true` means the device accepted it.
+    async fn exec_tune_command(&mut self, cmd: &TuneCommand) -> bool {
+        match cmd {
+            TuneCommand::MotorCtrl { motor_id, mode, target, timeout_ms } => {
+                let (mut s1, _s2) = self.senders();
+                matches!(
+                    self.session.motor_ctrl(*motor_id, *mode, *target, *timeout_ms, &mut s1).await,
+                    Ok(outcome) if outcome.ok
+                )
+            }
+            TuneCommand::WriteParam { id, value } => {
+                let (mut s1, mut s2) = self.senders();
+                self.session.write_param(id, *value as f64, &mut s1, &mut s2).await.is_ok()
+            }
+            TuneCommand::ReadParam { id } => {
+                let (mut s1, _s2) = self.senders();
+                self.session.read_param(id, &mut s1).await.is_ok()
+            }
+            TuneCommand::Estop { .. } => {
+                let mut es = self.estop_sender();
+                self.session.estop(&mut es).await.is_ok()
+            }
+        }
+    }
+
+    /// Drain the tuner's queue: execute each command, feed the outcome back, repeat until the
+    /// tuner stops asking for anything (it may chain, e.g. write → read back → next step).
+    async fn pump_autotune(&mut self) {
+        loop {
+            let Some(run) = self.autotune.as_mut() else { return };
+            if run.pending.is_empty() {
+                return;
+            }
+            let commands = std::mem::take(&mut run.pending);
+            for cmd in commands {
+                let accepted = self.exec_tune_command(&cmd).await;
+                if let Some(run) = self.autotune.as_mut() {
+                    let more = run.tuner.on_result(&cmd, accepted);
+                    run.pending.extend(more);
+                }
+            }
+        }
+    }
+
+    /// `autotune.start` / `status` / `cancel` / `commit` (contract §2).
+    async fn handle_autotune(&mut self, op: AutotuneOp) -> HostResult {
+        match op {
+            AutotuneOp::Start { actuator, motor_id, confirm } => {
+                if self.autotune.is_some() {
+                    return Err(OpsError::new(errors::ILLEGAL_VALUE, "已有一次整定在进行中，请先取消或提交"));
+                }
+                let profile = self.session.profile.clone();
+                let expected = match profile.autotune.actuator {
+                    pdef::AutotuneActuator::Chassis => "chassis",
+                    pdef::AutotuneActuator::Lift => "lift",
+                };
+                if actuator != expected {
+                    return Err(OpsError::new(
+                        errors::ILLEGAL_VALUE,
+                        format!("本机型整定对象为 {expected}，不接受 {actuator}"),
+                    ));
+                }
+                let _ = motor_id; // the profile owns the motor id; the request may only confirm it
+                let mut tuner = MotionTuner::new(&profile, confirm)?;
+                tuner.set_baseline(&self.tune_baseline());
+                self.autotune_seq = self.autotune_seq.wrapping_add(1);
+                tracing::info!(
+                    target: "audit",
+                    run_id = self.autotune_seq,
+                    actuator = %actuator,
+                    wheels_off_ground = confirm.wheels_off_ground,
+                    homed = confirm.homed,
+                    start_mid_travel = confirm.start_mid_travel,
+                    "autotune started"
+                );
+                self.autotune = Some(AutoRun { run_id: self.autotune_seq, tuner, pending: Vec::new() });
+                Ok(json!({ "runId": self.autotune_seq, "actuator": actuator }))
+            }
+            AutotuneOp::Status => {
+                let Some(run) = self.autotune.as_ref() else {
+                    return Err(OpsError::new(errors::ILLEGAL_VALUE, "当前没有整定任务"));
+                };
+                Ok(crate::v13::autotune_status_view(run.run_id, &run.tuner.status()))
+            }
+            AutotuneOp::Cancel => {
+                let Some(mut run) = self.autotune.take() else {
+                    return Err(OpsError::new(errors::ILLEGAL_VALUE, "当前没有整定任务"));
+                };
+                let commands = run.tuner.cancel();
+                self.autotune = Some(run);
+                if let Some(run) = self.autotune.as_mut() {
+                    run.pending = commands;
+                }
+                self.pump_autotune().await;
+                let run_id = self.autotune.as_ref().map(|r| r.run_id).unwrap_or(0);
+                tracing::warn!(target: "audit", run_id, "autotune cancelled by the operator");
+                Ok(json!({ "runId": run_id, "stopped": true }))
+            }
+            AutotuneOp::Commit { save_to_flash } => {
+                let Some(run) = self.autotune.as_ref() else {
+                    return Err(OpsError::new(errors::ILLEGAL_VALUE, "当前没有整定任务"));
+                };
+                let run_id = run.run_id;
+                if !matches!(run.tuner.status().phase, TunePhase::Done | TunePhase::Aborted) {
+                    return Err(OpsError::new(errors::ILLEGAL_VALUE, "整定尚未结束，暂不能提交"));
+                }
+                let fitted = run.tuner.fitted();
+                let profile = self.session.profile.clone();
+                let mut applied = Vec::new();
+                for fit in fitted {
+                    let triple = match fit.id.as_str() {
+                        "speed_loop" => &profile.autotune.speed_loop,
+                        "position_loop" => &profile.autotune.position_loop,
+                        other => {
+                            tracing::warn!(target: "audit", loop_name = %other, "unknown autotune loop, skipped");
+                            continue;
+                        }
+                    };
+                    for (id, value) in [(triple.kp.clone(), fit.kp), (triple.ki.clone(), fit.ki), (triple.kd.clone(), fit.kd)] {
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let (mut s1, mut s2) = self.senders();
+                        match self.session.write_param(&id, value as f64, &mut s1, &mut s2).await {
+                            Ok(_) => applied.push(json!({ "id": id, "value": value })),
+                            Err(e) => tracing::error!(target: "audit", id = %id, code = e.code, "autotune commit write failed"),
+                        }
+                    }
+                }
+                let mut saved = false;
+                if save_to_flash {
+                    let (mut s1, _s2) = self.senders();
+                    match self.session.save_flash(&mut s1).await {
+                        Ok(()) => saved = true,
+                        Err(e) => tracing::error!(target: "audit", code = e.code, "autotune commit save failed"),
+                    }
+                }
+                self.autotune = None;
+                tracing::info!(
+                    target: "audit",
+                    run_id,
+                    applied = applied.len(),
+                    saved,
+                    "autotune committed"
+                );
+                Ok(json!({ "runId": run_id, "applied": applied, "saved": saved }))
+            }
+        }
     }
 
     fn status_json(&self) -> Json {
@@ -476,6 +813,9 @@ impl Actor {
 
     fn handle_push(&mut self, frame: Frame) {
         self.mark_rx();
+        // Feed the rtt/telemetry window every inbound frame (contract §4 rule 4): the keepalive
+        // bookkeeping must see PONG and telemetry alike, whatever the frame was.
+        self.session.on_frame(&frame);
         match frame.cmd {
             CMD_TELEMETRY => {
                 Metrics::inc(&self.metrics.telemetry_frames, 1);
@@ -489,7 +829,12 @@ impl Actor {
                         self.telemetry_wrap = wrap;
                         self.telemetry_last_raw = last;
                         for (index, value) in t.values.iter().enumerate() {
-                            let id = self.maps.telemetry.sample_id(t.ch, index);
+                            // Contract §4 rule 7: the profile's channel definition wins over the
+                            // module table; the module table is the v1.2 / unknown-model fallback.
+                            let id = match self.session.profile.telemetry_channel(t.ch) {
+                                Some(ch) if index < ch.fields.len() => ch.fields[index].key.clone(),
+                                _ => self.maps.telemetry.sample_id(t.ch, index),
+                            };
                             self.telemetry.push(TelemetrySample {
                                 id,
                                 value: *value as f64,
@@ -503,6 +848,13 @@ impl Actor {
                                 value: (t.values[0] - t.values[1]) as f64,
                                 illegal: false,
                             });
+                        }
+                        // A live auto-tune run sees every sample; its commands are drained on the
+                        // next tick (this handler is synchronous by design — one device request is
+                        // in flight at a time, and the tuner must not re-enter it).
+                        if let Some(run) = self.autotune.as_mut() {
+                            let cmds = run.tuner.on_telemetry(t.ch, t.ts_ms, &t.values);
+                            run.pending.extend(cmds);
                         }
                     }
                     Err(e) => {
@@ -540,8 +892,21 @@ impl Actor {
                     self.emit(ServerEvent::StateReason {
                         state: report.state,
                         reason: report.reason,
-                        label: reason_label,
+                        label: reason_label.clone(),
                     });
+                    // A device-side stop is an estop the UI did not ask for (contract §3): the
+                    // frontend must raise the red bar and highlight the estop button.
+                    if is_estop_reason(report.reason) {
+                        tracing::warn!(
+                            target: "audit",
+                            reason = format_args!("0x{:02X}", report.reason),
+                            reason_label = %reason_label,
+                            "device-reported stop (derived estop)"
+                        );
+                        self.emit(ServerEvent::EstopEvent {
+                            view: crate::v13::estop_view("device", report.reason, &reason_label),
+                        });
+                    }
                 }
                 Err(e) => tracing::warn!(target: "audit", "state frame invalid: {e}"),
             },
@@ -592,6 +957,21 @@ impl Actor {
     }
 }
 
+/// The six `CMD_STATE` reason codes that mean "the device stopped itself" (contract §3): a host
+/// estop, a link watchdog, the local PB12 button, encoder feedback loss, a lift stall, and the
+/// lift soft limit. Any of them raises the frontend estop bar with `source = "device"`.
+fn is_estop_reason(reason: u8) -> bool {
+    matches!(
+        reason,
+        protocol::REASON_HOST_ESTOP
+            | protocol::REASON_LINK_WATCHDOG
+            | protocol::REASON_LOCAL_ESTOP
+            | protocol::REASON_NO_ENCODER_FB
+            | protocol::REASON_LIFT_STALL
+            | protocol::REASON_LIFT_SOFT_LIMIT
+    )
+}
+
 fn sanitize(name: &str) -> String {
     let mut out: String = name
         .chars()
@@ -620,6 +1000,7 @@ pub fn spawn(
     business: Vec<String>,
     perf: Arc<RwLock<Performance>>,
     maps: Arc<Maps>,
+    profile: Arc<RwLock<Arc<ActiveProfile>>>,
 ) -> HostHandle {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let info = Arc::new(HostInfo {
@@ -652,6 +1033,9 @@ pub fn spawn(
         last_state: DeviceState::Disconnected,
         calib_deadline: None,
         maps,
+        profile,
+        autotune: None,
+        autotune_seq: 0,
     };
 
     // 50 ms telemetry batching (appendix A §5.4): the actor drains its buffer on a timer.
@@ -710,10 +1094,24 @@ pub fn spawn(
                     actor.last_state = hello.state;
                     actor.load_set_for_uid(&hello.uid);
                     let conflicts = actor.name_conflicts(&hello.uid);
+                    // Resolve the profile from the model the device just reported (contract §1):
+                    // a missing / unsealed / tampered profile falls back to `generic_v1_2` and the
+                    // session keeps its conservative limits — never a guessed motion range.
+                    let (profile, profile_warning) = actor.adopt_profile(&hello.device_model);
                     let mut out = actor.status_json();
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("nameConflicts".into(), json!(conflicts));
+                        obj.insert("caps".into(), json!(hello.caps));
+                        obj.insert("deviceModel".into(), json!(hello.device_model));
+                        obj.insert("capsFallback".into(), json!(hello.caps_fallback));
+                        obj.insert("capsWarning".into(), json!(hello.caps_warning));
+                        obj.insert("profileWarning".into(), json!(profile_warning));
+                        obj.insert("profile".into(), crate::v13::profile_view(&profile));
                     }
+                    let profile_view = crate::v13::profile_view(&profile);
+                    actor.emit(ServerEvent::Profile { view: profile_view });
+                    let meta = crate::v13::telemetry_meta(&profile, &actor.maps);
+                    actor.emit(ServerEvent::TelemetryMeta { view: meta });
                     actor.emit(ServerEvent::DeviceState { state: hello.state, label: hello.state.label() });
                     answer!(reply, Ok(out));
                 }
@@ -1000,8 +1398,94 @@ pub fn spawn(
                     }
                     actor.mark_rx();
                 }
-                HostCmd::FlushTelemetry => actor.flush_telemetry(),
-                HostCmd::Tick => actor.tick(),
+                // ---- v1.3 actions (contract §2) -----------------------------------------
+                // Every one of these runs here, on the actor thread, so a motion command can
+                // never overlap another device request. The capability gate is not re-checked
+                // here: `Session` consults `caps_allow` at the single send point (rule 1).
+                HostCmd::Estop { source, reply } => {
+                    let mut es = actor.estop_sender();
+                    let result = actor.session.estop(&mut es).await;
+                    let out = actor.finish_action(source, CMD_ESTOP, result);
+                    answer!(reply, out);
+                }
+                HostCmd::MotorCtrl { motor_id, mode, target, timeout_ms, reply } => {
+                    let (mut s1, _s2) = actor.senders();
+                    let result = actor.session.motor_ctrl(motor_id, mode, target, timeout_ms, &mut s1).await;
+                    let out = actor.finish_action("host", protocol::CMD_MOTOR_CTRL, result);
+                    answer!(reply, out);
+                }
+                HostCmd::ServoCtrl { servo_id, angle_deg, duration_ms, reply } => {
+                    let (mut s1, _s2) = actor.senders();
+                    let result = actor.session.servo_ctrl(servo_id, angle_deg, duration_ms, &mut s1).await;
+                    let out = actor.finish_action("host", protocol::CMD_SERVO_CTRL, result);
+                    answer!(reply, out);
+                }
+                HostCmd::ChassisMove { mode, value, speed, timeout_ms, reply } => {
+                    let (mut s1, _s2) = actor.senders();
+                    let result = actor.session.chassis_move(mode, value, speed, timeout_ms, &mut s1).await;
+                    let out = actor.finish_action("host", protocol::CMD_CHASSIS_MOVE, result);
+                    answer!(reply, out);
+                }
+                HostCmd::SubscribeTelemetry { channels, report_hz, reply } => {
+                    let (mut s1, mut s2) = actor.senders();
+                    // The report rate goes through the existing `CMD_REPORT_RATE (0x20)`; no new
+                    // parameter is invented for it (contract §2).
+                    if let Some(hz) = report_hz {
+                        if let Err(e) = actor.session.set_report_rate(hz, &mut s1).await {
+                            answer!(reply, Err(e));
+                        }
+                    }
+                    let result = match actor.session.subscribe_telemetry(&channels, &mut s2).await {
+                        Ok(sub) => {
+                            tracing::info!(
+                                target: "audit",
+                                channels = ?sub.channels,
+                                report_hz = sub.report_hz,
+                                epoch = sub.epoch,
+                                "telemetry subscribe"
+                            );
+                            Ok(crate::v13::camelize(json!(sub)))
+                        }
+                        Err(e) => Err(e),
+                    };
+                    answer!(reply, result);
+                }
+                HostCmd::ProfileGet(reply) => {
+                    let profile = actor.session.profile.clone();
+                    answer!(reply, Ok(crate::v13::profile_view(&profile)));
+                }
+                HostCmd::Autotune { op, reply } => {
+                    let result = actor.handle_autotune(op).await;
+                    answer!(reply, result);
+                }
+                HostCmd::FlushTelemetry => {
+                    actor.flush_telemetry();
+                    actor.pump_autotune().await;
+                }
+                HostCmd::Tick => {
+                    actor.tick();
+                    // Deadlines first (the tuner's step hold / settle window), then the
+                    // dual-speed keepalive PING, whose cadence is independent of action ACKs.
+                    if actor.autotune.is_some() {
+                        if let Some(run) = actor.autotune.as_mut() {
+                            let cmds = run.tuner.on_tick(now_ms());
+                            run.pending.extend(cmds);
+                        }
+                        actor.pump_autotune().await;
+                    }
+                    let (mut s1, _s2) = actor.senders();
+                    if let Ok(Some(rtt)) = actor.session.keepalive_ping(Instant::now(), &mut s1).await {
+                        let _ = actor.bus.send(ServerEvent::Latency {
+                            view: json!({
+                                "cmd": protocol::CMD_PING,
+                                "pingRttMs": rtt,
+                                "sentToAckMs": null,
+                                "ackToMotionMs": null,
+                                "sentToMotionMs": null,
+                            }),
+                        });
+                    }
+                }
             }
         }
     });

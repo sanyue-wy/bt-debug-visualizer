@@ -18,6 +18,7 @@ pub mod session;
 pub mod settings;
 pub mod single_instance;
 pub mod soak;
+pub mod v13;
 
 pub fn main_entry() -> i32 {
     cli::dispatch()

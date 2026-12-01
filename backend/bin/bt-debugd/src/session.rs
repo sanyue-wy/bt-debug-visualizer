@@ -12,6 +12,9 @@ pub struct DeviceRuntime {
     transport: Option<Box<dyn BluetoothTransport>>,
     pub link_connected: bool,
     pub link_name: String,
+    /// v1.3 §1 `linkType`: `serial` / `ble` / `mock`, set by the caller that picks the transport
+    /// (the transport itself only knows its display name). Never guessed by the frontend.
+    pub link_type: &'static str,
     pub sm: StateMachine,
 }
 
@@ -52,6 +55,15 @@ impl DeviceRuntime {
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         match self.transport.as_mut() {
             Some(t) => t.write(bytes),
+            None => Err(TransportError::NotConnected),
+        }
+    }
+
+    /// Highest-priority write path for the `0x31` estop frame (contract §4 rule 3): SPP/BLE
+    /// jump the queue of pending motion frames instead of waiting behind them.
+    pub fn write_estop(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        match self.transport.as_mut() {
+            Some(t) => t.send_estop(bytes),
             None => Err(TransportError::NotConnected),
         }
     }

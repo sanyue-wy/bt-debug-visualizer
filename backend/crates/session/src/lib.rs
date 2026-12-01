@@ -18,7 +18,7 @@ pub use autotune::{
     TuneStep, UnsupportedTuner,
 };
 pub use ops::{
-    servo_param_id, BatchOutcome, CalibReply, HelloReport, OpsError, ReadOutcome, ServoOutcome,
-    Session, WriteOutcome, MAX_SERVOS,
+    servo_param_id, ActionLatency, ActionOutcome, BatchOutcome, CalibReply, HelloReport, OpsError, ReadOutcome,
+    ServoOutcome, Session, WriteOutcome, MAX_SERVOS,
 };
 pub use paramset::{ChangeEntry, ChangeResult, DiffEntry, DiffKind, ParamSet, StoredValue};

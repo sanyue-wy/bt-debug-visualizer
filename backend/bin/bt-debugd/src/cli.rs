@@ -27,6 +27,10 @@ pub struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+// `Serve(ServeArgs)` is much larger than the unit variants. The enum is built once at start-up and
+// lives on the stack for one `dispatch` call, so the size difference costs nothing; boxing the
+// variant would break the `clap` derive, which needs `Args` on the field type.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// 启动后端（默认绑定 127.0.0.1 的随机端口）
     Serve(ServeArgs),
@@ -264,7 +268,7 @@ fn ble_scan_command(args: BleScanArgs) -> i32 {
             EXIT_OK
         }
         Ok(devices) => {
-            println!("{:<20} {:<20} {:>5}  {}", "名称", "MAC", "RSSI", "提示");
+            println!("{:<20} {:<20} {:>5}  提示", "名称", "MAC", "RSSI");
             for d in devices {
                 println!(
                     "{:<20} {:<20} {:>5}  {}",
@@ -489,7 +493,7 @@ fn parse_replay_line(line: &str, index: usize) -> Result<serde_json::Value, serd
             _ => return Err(serde_json::json!({ "index": index, "error": format!("非法字符 {ch:?}") })),
         }
     }
-    if hex.is_empty() || hex.len() % 2 != 0 {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
         return Err(serde_json::json!({ "index": index, "error": "hex 长度必须为偶数且非空" }));
     }
     Ok(serde_json::json!({ "hex": hex }))
@@ -505,7 +509,7 @@ fn hex_only(text: &str) -> Option<String> {
             _ => return None,
         }
     }
-    (hex.len() % 2 == 0 && !hex.is_empty()).then_some(hex)
+    (hex.len().is_multiple_of(2) && !hex.is_empty()).then_some(hex)
 }
 
 fn replay_command(args: ReplayArgs) -> i32 {
@@ -1124,7 +1128,7 @@ fn ports_command() -> i32 {
             EXIT_OK
         }
         Ok(ports) => {
-            println!("{:<12} {:<10} {}", "端口", "类型", "产品");
+            println!("{:<12} {:<10} 产品", "端口", "类型");
             for p in ports {
                 println!("{:<12} {:<10} {}", p.port_name, p.kind, p.product.unwrap_or_default());
             }
