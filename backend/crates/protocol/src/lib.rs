@@ -28,13 +28,34 @@ pub const CMD_REPORT_RATE: u8 = 0x20;
 pub const CMD_PSET_VERSION: u8 = 0x21;
 pub const CMD_ZERO_CALIB: u8 = 0x30;
 
+/// v1.3 action commands (appendix A §3, `RUN_DEBUG` firmware builds only).
+pub const CMD_ESTOP: u8 = 0x31;
+pub const CMD_MOTOR_CTRL: u8 = 0x32;
+pub const CMD_SERVO_CTRL: u8 = 0x33;
+pub const CMD_CHASSIS_MOVE: u8 = 0x34;
+
 pub const CMD_STATE: u8 = 0x40;
 pub const CMD_TELEMETRY: u8 = 0x41;
 pub const CMD_HEARTBEAT: u8 = 0x42;
 pub const CMD_CALIB_DONE: u8 = 0x43;
 
 pub const fn is_host_command(cmd: u8) -> bool {
-    matches!(cmd, CMD_HELLO | CMD_PING | CMD_GET | CMD_SET | CMD_LIST | CMD_SAVE | CMD_REPORT_RATE | CMD_PSET_VERSION | CMD_ZERO_CALIB)
+    matches!(
+        cmd,
+        CMD_HELLO
+            | CMD_PING
+            | CMD_GET
+            | CMD_SET
+            | CMD_LIST
+            | CMD_SAVE
+            | CMD_REPORT_RATE
+            | CMD_PSET_VERSION
+            | CMD_ZERO_CALIB
+            | CMD_ESTOP
+            | CMD_MOTOR_CTRL
+            | CMD_SERVO_CTRL
+            | CMD_CHASSIS_MOVE
+    )
 }
 
 pub const fn is_device_command(cmd: u8) -> bool {
@@ -44,6 +65,34 @@ pub const fn is_device_command(cmd: u8) -> bool {
 pub const fn is_action_command(cmd: u8) -> bool {
     matches!(cmd, CMD_SAVE | CMD_ZERO_CALIB)
 }
+
+/// v1.3 motion commands introduced by appendix A §3.
+pub const fn is_v13_motion_command(cmd: u8) -> bool {
+    matches!(cmd, CMD_MOTOR_CTRL | CMD_SERVO_CTRL | CMD_CHASSIS_MOVE)
+}
+
+/// Non-idempotent v1.3 actions: the host must send them with `max_attempts = 1`.
+pub const fn is_v13_nonidempotent(cmd: u8) -> bool {
+    is_v13_motion_command(cmd)
+}
+
+// ---------------------------------------------------------------------------
+// Capability bitmap (appendix A §1)
+// ---------------------------------------------------------------------------
+
+pub const CAP_ESTOP: u32 = 0x0001;
+pub const CAP_MOTOR_CTRL: u32 = 0x0002;
+pub const CAP_SERVO_CTRL: u32 = 0x0004;
+pub const CAP_CHASSIS_DIFF: u32 = 0x0008;
+pub const CAP_CHASSIS_MECANUM: u32 = 0x0010;
+pub const CAP_IMU_GYRO: u32 = 0x0020;
+pub const CAP_LIFT_AXIS: u32 = 0x0040;
+
+/// Highest `proto_ver` whose HELLO response carries the caps/model tail.
+pub const PROTO_VER_V1_3: u16 = 0x0103;
+
+/// Maximum accepted `device_model` length on the wire.
+pub const MAX_DEVICE_MODEL_LEN: usize = 32;
 
 /// Result codes (§3, frozen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +185,8 @@ pub enum ProtocolError {
     ValueOutOfRange,
     #[error("1007 malformed hello response: {0} bytes")]
     BadHello(usize),
+    #[error("1007 device_model must be 0..=32 visible ASCII bytes")]
+    BadDeviceModel,
     #[error("1007 frame is not the expected response")]
     WrongFrame,
 }
@@ -542,6 +593,132 @@ impl HelloInfo {
             rate: p[21],
         })
     }
+
+    /// v1.3 tail header: `caps(u32 BE) | model_len(u8)`.
+    pub const TAIL_HEADER_LEN: usize = 5;
+
+    /// Decode the v1.2 fields **and** the optional v1.3 tail.
+    ///
+    /// The base fields follow the v1.2 rules byte for byte. The tail is purely
+    /// additive: a missing or malformed tail never fails the connection, it
+    /// yields [`HelloCaps::default()`] (`caps = 0`, empty model) plus a
+    /// [`HelloTailWarning`] for the caller to log (appendix A §1).
+    pub fn decode_with_tail(frame: &Frame) -> Result<(Self, HelloCaps), ProtocolError> {
+        let base = Self::decode(frame)?;
+        let tail = Self::parse_tail(&base, &frame.payload);
+        Ok((base, tail))
+    }
+
+    /// Parse just the tail of an already-decoded HELLO response payload.
+    pub fn parse_tail(base: &HelloInfo, payload: &[u8]) -> HelloCaps {
+        if base.proto_ver < PROTO_VER_V1_3 {
+            return HelloCaps { warning: Some(HelloTailWarning::NotV13), ..HelloCaps::default() };
+        }
+        let tail = payload.get(Self::PAYLOAD_LEN..).unwrap_or(&[]);
+        if tail.is_empty() {
+            return HelloCaps { warning: Some(HelloTailWarning::Absent), ..HelloCaps::default() };
+        }
+        if tail.len() < Self::TAIL_HEADER_LEN {
+            return HelloCaps {
+                warning: Some(HelloTailWarning::Truncated { remaining: tail.len(), model_len: 0 }),
+                ..HelloCaps::default()
+            };
+        }
+        let caps = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        let model_len = tail[4] as usize;
+        if model_len > MAX_DEVICE_MODEL_LEN {
+            return HelloCaps {
+                warning: Some(HelloTailWarning::ModelLenTooLong(tail[4])),
+                ..HelloCaps::default()
+            };
+        }
+        let model = &tail[Self::TAIL_HEADER_LEN..];
+        if model.len() < model_len {
+            return HelloCaps {
+                warning: Some(HelloTailWarning::Truncated { remaining: model.len(), model_len: tail[4] }),
+                ..HelloCaps::default()
+            };
+        }
+        let raw = &model[..model_len];
+        if let Some(bad) = raw.iter().copied().find(|b| !(0x20..=0x7E).contains(b)) {
+            return HelloCaps { warning: Some(HelloTailWarning::NonVisibleAscii(bad)), ..HelloCaps::default() };
+        }
+        HelloCaps { caps, device_model: String::from_utf8(raw.to_vec()).unwrap_or_default(), warning: None }
+    }
+
+    /// Encode a v1.3 HELLO response: the 22 v1.2 payload bytes plus the tail.
+    pub fn encode_frame_with_tail(&self, seq: u8, tail: &HelloCaps) -> Result<Frame, ProtocolError> {
+        if tail.device_model.len() > MAX_DEVICE_MODEL_LEN {
+            return Err(ProtocolError::BadDeviceModel);
+        }
+        if tail.device_model.bytes().any(|b| !(0x20..=0x7E).contains(&b)) {
+            return Err(ProtocolError::BadDeviceModel);
+        }
+        let mut payload = Vec::with_capacity(Self::PAYLOAD_LEN + Self::TAIL_HEADER_LEN + tail.device_model.len());
+        payload.extend_from_slice(&self.proto_ver.to_be_bytes());
+        payload.push(self.state);
+        payload.extend_from_slice(&self.uid);
+        payload.extend_from_slice(&self.fw_ver.to_be_bytes());
+        payload.extend_from_slice(&self.pset_ver.to_be_bytes());
+        payload.push(self.rate);
+        payload.extend_from_slice(&tail.caps.to_be_bytes());
+        payload.push(tail.device_model.len() as u8);
+        payload.extend_from_slice(tail.device_model.as_bytes());
+        Frame::response(CMD_HELLO, seq, ResultCode::Accepted, payload)
+    }
+}
+
+/// v1.3 HELLO tail: `caps(u32 BE) | model_len(u8) | device_model_ascii`.
+///
+/// `Default` is the v1.2 fallback (`caps = 0`, no model), which is exactly what
+/// a missing or malformed tail decodes to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HelloCaps {
+    pub caps: u32,
+    pub device_model: String,
+    /// `Some` when the tail was absent or malformed and the fallback was used.
+    pub warning: Option<HelloTailWarning>,
+}
+
+impl HelloCaps {
+    pub fn supports(&self, cap: u32) -> bool {
+        self.caps & cap != 0
+    }
+
+    /// `true` when no caps/model tail was usable — the host must stay on the
+    /// `generic_v1_2` profile.
+    pub fn is_fallback(&self) -> bool {
+        self.warning.is_some()
+    }
+}
+
+/// Reason a v1.3 HELLO tail was rejected; the connection is never refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloTailWarning {
+    /// `proto_ver < 0x0103`: the device predates the tail.
+    NotV13,
+    /// `proto_ver >= 0x0103` but no tail bytes were sent.
+    Absent,
+    /// `model_len > 32`.
+    ModelLenTooLong(u8),
+    /// Fewer than `5 + model_len` tail bytes; `remaining` is what arrived.
+    Truncated { remaining: usize, model_len: u8 },
+    /// `device_model` contained a byte outside `0x20..=0x7E`.
+    NonVisibleAscii(u8),
+}
+
+impl fmt::Display for HelloTailWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotV13 => write!(f, "proto_ver < 0x0103, no caps tail"),
+            Self::Absent => write!(f, "caps tail absent"),
+            Self::ModelLenTooLong(len) => write!(f, "model_len {len} > {MAX_DEVICE_MODEL_LEN}"),
+            Self::Truncated { remaining, model_len } => {
+                write!(f, "caps tail truncated: {remaining} B left, need 5 + {model_len}")
+            }
+            Self::NonVisibleAscii(b) => write!(f, "device_model has non-visible ASCII byte 0x{b:02X}"),
+        }
+    }
 }
 
 /// 24 uppercase hex digits (T4).
@@ -780,6 +957,238 @@ impl Telemetry {
         }
         Ok(Self { ch, ts_ms, values })
     }
+}
+
+// ---------------------------------------------------------------------------
+// v1.3 action commands (appendix A §3), telemetry channels (§4), reasons (§2)
+// ---------------------------------------------------------------------------
+
+/// `CMD_ESTOP (0x31)`: request payload is empty, response is `result` only.
+pub fn encode_estop() -> Vec<u8> {
+    Vec::new()
+}
+
+/// `CMD_MOTOR_CTRL (0x32)` request: `motor_id(1) | mode(1) | target(f32 BE) | timeout_ms(u16 BE)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotorCtrl {
+    pub motor_id: u8,
+    pub mode: u8,
+    pub target: f32,
+    pub timeout_ms: u16,
+}
+
+pub const MOTOR_CTRL_LEN: usize = 8;
+pub const MOTOR_CTRL_RESP_LEN: usize = 2;
+
+/// `motor_id` 0..=3 are the logical wheels, `4` is the lift axis (Example_Car).
+pub const MOTOR_ID_WHEEL_FIRST: u8 = 0;
+pub const MOTOR_ID_WHEEL_LAST: u8 = 3;
+pub const MOTOR_ID_LIFT: u8 = 4;
+
+/// `mode`: 0 stop, 1 speed (mm/s), 2 position (mm), 3 open-loop (%).
+/// Wheels accept `0/1/3` (`2` answers `OutOfRange`); the lift accepts `0/1/2/3`.
+pub const MOTOR_MODE_STOP: u8 = 0;
+pub const MOTOR_MODE_SPEED: u8 = 1;
+pub const MOTOR_MODE_POSITION: u8 = 2;
+pub const MOTOR_MODE_OPEN_LOOP: u8 = 3;
+
+pub fn encode_motor_ctrl(req: MotorCtrl) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MOTOR_CTRL_LEN);
+    out.push(req.motor_id);
+    out.push(req.mode);
+    out.extend_from_slice(&req.target.to_bits().to_be_bytes());
+    out.extend_from_slice(&req.timeout_ms.to_be_bytes());
+    out
+}
+
+pub fn parse_motor_ctrl(payload: &[u8]) -> Result<MotorCtrl, ProtocolError> {
+    let b = payload_prefix(payload, MOTOR_CTRL_LEN)?;
+    Ok(MotorCtrl {
+        motor_id: b[0],
+        mode: b[1],
+        target: f32::from_bits(u32::from_be_bytes([b[2], b[3], b[4], b[5]])),
+        timeout_ms: u16::from_be_bytes([b[6], b[7]]),
+    })
+}
+
+/// `CMD_MOTOR_CTRL` response payload (after the result byte): `motor_id(1) | mode(1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotorCtrlAck {
+    pub motor_id: u8,
+    pub mode: u8,
+}
+
+pub fn encode_motor_ctrl_response(ack: MotorCtrlAck) -> Vec<u8> {
+    vec![ack.motor_id, ack.mode]
+}
+
+pub fn parse_motor_ctrl_response(payload: &[u8]) -> Result<MotorCtrlAck, ProtocolError> {
+    let b = payload_prefix(payload, MOTOR_CTRL_RESP_LEN)?;
+    Ok(MotorCtrlAck { motor_id: b[0], mode: b[1] })
+}
+
+/// `CMD_SERVO_CTRL (0x33)` request: `servo_id(1) | angle_deg(f32 BE) | duration_ms(u16 BE)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ServoCtrl {
+    pub servo_id: u8,
+    pub angle_deg: f32,
+    pub duration_ms: u16,
+}
+
+pub const SERVO_CTRL_LEN: usize = 7;
+pub const SERVO_CTRL_RESP_LEN: usize = 5;
+
+/// `servo_id = 0` is the bucket servo on Example_Car.
+pub const SERVO_ID_BUCKET: u8 = 0;
+
+pub fn encode_servo_ctrl(req: ServoCtrl) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SERVO_CTRL_LEN);
+    out.push(req.servo_id);
+    out.extend_from_slice(&req.angle_deg.to_bits().to_be_bytes());
+    out.extend_from_slice(&req.duration_ms.to_be_bytes());
+    out
+}
+
+pub fn parse_servo_ctrl(payload: &[u8]) -> Result<ServoCtrl, ProtocolError> {
+    let b = payload_prefix(payload, SERVO_CTRL_LEN)?;
+    Ok(ServoCtrl {
+        servo_id: b[0],
+        angle_deg: f32::from_bits(u32::from_be_bytes([b[1], b[2], b[3], b[4]])),
+        duration_ms: u16::from_be_bytes([b[5], b[6]]),
+    })
+}
+
+/// `CMD_SERVO_CTRL` response payload: `servo_id(1) | clamped_deg(f32 BE)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ServoCtrlAck {
+    pub servo_id: u8,
+    /// Angle actually applied after the safety clamp — the UI must mirror this,
+    /// not the requested value.
+    pub clamped_deg: f32,
+}
+
+pub fn encode_servo_ctrl_response(ack: ServoCtrlAck) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SERVO_CTRL_RESP_LEN);
+    out.push(ack.servo_id);
+    out.extend_from_slice(&ack.clamped_deg.to_bits().to_be_bytes());
+    out
+}
+
+pub fn parse_servo_ctrl_response(payload: &[u8]) -> Result<ServoCtrlAck, ProtocolError> {
+    let b = payload_prefix(payload, SERVO_CTRL_RESP_LEN)?;
+    Ok(ServoCtrlAck {
+        servo_id: b[0],
+        clamped_deg: f32::from_bits(u32::from_be_bytes([b[1], b[2], b[3], b[4]])),
+    })
+}
+
+/// `CMD_CHASSIS_MOVE (0x34)` request: `mode(1) | value(f32 BE) | speed(f32 BE) | timeout_ms(u16 BE)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChassisMove {
+    pub mode: u8,
+    pub value: f32,
+    pub speed: f32,
+    pub timeout_ms: u16,
+}
+
+pub const CHASSIS_MOVE_LEN: usize = 11;
+pub const CHASSIS_MOVE_RESP_LEN: usize = 1;
+
+/// `mode`: 0 stop, 1 forward/backward (mm), 2 turn in place (deg), 3 strafe.
+pub const CHASSIS_MODE_STOP: u8 = 0;
+pub const CHASSIS_MODE_FORWARD: u8 = 1;
+pub const CHASSIS_MODE_TURN: u8 = 2;
+pub const CHASSIS_MODE_STRAFE: u8 = 3;
+
+pub fn encode_chassis_move(req: ChassisMove) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CHASSIS_MOVE_LEN);
+    out.push(req.mode);
+    out.extend_from_slice(&req.value.to_bits().to_be_bytes());
+    out.extend_from_slice(&req.speed.to_bits().to_be_bytes());
+    out.extend_from_slice(&req.timeout_ms.to_be_bytes());
+    out
+}
+
+pub fn parse_chassis_move(payload: &[u8]) -> Result<ChassisMove, ProtocolError> {
+    let b = payload_prefix(payload, CHASSIS_MOVE_LEN)?;
+    Ok(ChassisMove {
+        mode: b[0],
+        value: f32::from_bits(u32::from_be_bytes([b[1], b[2], b[3], b[4]])),
+        speed: f32::from_bits(u32::from_be_bytes([b[5], b[6], b[7], b[8]])),
+        timeout_ms: u16::from_be_bytes([b[9], b[10]]),
+    })
+}
+
+/// `CMD_CHASSIS_MOVE` response payload: `mode(1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChassisMoveAck {
+    pub mode: u8,
+}
+
+pub fn encode_chassis_move_response(ack: ChassisMoveAck) -> Vec<u8> {
+    vec![ack.mode]
+}
+
+pub fn parse_chassis_move_response(payload: &[u8]) -> Result<ChassisMoveAck, ProtocolError> {
+    let b = payload_prefix(payload, CHASSIS_MOVE_RESP_LEN)?;
+    Ok(ChassisMoveAck { mode: b[0] })
+}
+
+/// `CMD_ESTOP (0x31)` response payload: the result byte only, nothing after it.
+pub fn parse_estop_response(payload: &[u8]) -> Result<(), ProtocolError> {
+    if payload.is_empty() { Ok(()) } else { Err(ProtocolError::Truncated) }
+}
+
+/// v1.3 telemetry channels carried by `CMD_TELEMETRY (0x41)` (appendix A §4).
+pub const TELEM_CH_DIAG: u8 = 0x10;
+pub const TELEM_CH_MOTOR: u8 = 0x11;
+pub const TELEM_CH_SERVO: u8 = 0x12;
+
+/// `ch = 0x10`: `[odom_x_mm, odom_y_mm, yaw_deg, measured_v_mmps,
+/// at8236_total_frames, at8236_cmd_busy, tx_drops]`.
+///
+/// `yaw_deg` is encoder-odometry heading, not an IMU angle; the three counters
+/// arrive mod 2^24 (see [`wrap_counter`]).
+pub const TELEM_CH_DIAG_VALUES: usize = 7;
+/// `ch = 0x11`: `[motor_id, target, measured, output_pct, encoder_count]`.
+pub const TELEM_CH_MOTOR_VALUES: usize = 5;
+/// `ch = 0x12`: `[servo_cur_deg, servo_tgt_deg, lift_pos_mm, lift_tgt_mm]`.
+pub const TELEM_CH_SERVO_VALUES: usize = 4;
+
+/// Counters are sent mod `2^24` so they stay exact in `f32` (appendix A §4).
+pub const COUNTER_WRAP: u32 = 1 << 24;
+
+/// Wrap a free-running counter into the wire representation: `val & 0x00FFFFFF`.
+pub fn wrap_counter(raw: u32) -> f32 {
+    (raw & (COUNTER_WRAP - 1)) as f32
+}
+
+/// Smallest forward delta between two mod-2^24 counters (the host must unwrap).
+pub fn counter_delta(prev: f32, now: f32) -> f32 {
+    let d = now - prev;
+    if d < 0.0 { d + COUNTER_WRAP as f32 } else { d }
+}
+
+/// `CMD_STATE (0x40)` state bytes referenced by the v1.3 reason table.
+pub const DEVICE_STATE_IDLE: u8 = 1;
+pub const DEVICE_STATE_FAULT: u8 = 6;
+
+/// Device `reason` codes for `CMD_STATE (0x40)` (appendix A §2).
+///
+/// `0x02` is our own ESTOP, `0x07` the host-link watchdog, `0x08` the physical
+/// PB12 button; `0x10..0x12` are faults.
+pub const REASON_HOST_ESTOP: u8 = 0x02;
+pub const REASON_LINK_WATCHDOG: u8 = 0x07;
+pub const REASON_LOCAL_ESTOP: u8 = 0x08;
+pub const REASON_NO_ENCODER_FB: u8 = 0x10;
+pub const REASON_LIFT_STALL: u8 = 0x11;
+pub const REASON_LIFT_SOFT_LIMIT: u8 = 0x12;
+
+/// Reserved frame length of a `CMD_ESTOP` request, for asserting the empty payload.
+pub const ESTOP_LEN: usize = 0;
+
+fn payload_prefix(payload: &[u8], len: usize) -> Result<&[u8], ProtocolError> {
+    payload.get(..len).ok_or(ProtocolError::Truncated)
 }
 
 #[cfg(test)]
@@ -1030,6 +1439,307 @@ mod tests {
             assert_eq!(id, pos_kp());
             assert_eq!(value, Value::Float32(2.4));
             assert_eq!(parse_set_response(&Frame::request(CMD_SET, 2, vec![]).unwrap()).unwrap_err(), ProtocolError::WrongFrame);
+        }
+    }
+
+    /// v1.3 samples copied from the firmware's `docs/v13_golden_frames.json`
+    /// (`source_tag = btdbg-sdk-ready`). The wires are byte-for-byte firmware
+    /// output, CRC included, so any encoder drift fails here.
+    mod v13_golden {
+        use super::*;
+
+        fn wire(frame: &Frame) -> Vec<u8> {
+            framing::encode(&frame.encode()).expect("golden frame encodes")
+        }
+
+        /// Strip COBS/CRC from a golden wire sample and return the L2 bytes.
+        fn l2(bytes: &[u8]) -> Vec<u8> {
+            let mut deframer = framing::Deframer::new();
+            let mut frames: Vec<_> = deframer.push(bytes).into_iter().collect();
+            assert_eq!(frames.len(), 1, "golden sample must hold exactly one frame");
+            frames.pop().unwrap().expect("golden frame decodes")
+        }
+
+        fn from_hex(s: &str) -> Vec<u8> {
+            (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect()
+        }
+
+        // 0x31 ESTOP ---------------------------------------------------------
+        const ESTOP_REQ: &str = "0531020be900";
+        const ESTOP_RESP: &str = "03b10203633100";
+
+        #[test]
+        fn estop_frames_match_golden_bytes() {
+            let req = Frame::request(CMD_ESTOP, 2, encode_estop()).unwrap();
+            assert_eq!(wire(&req), from_hex(ESTOP_REQ));
+            assert_eq!(l2(&from_hex(ESTOP_REQ)), req.encode());
+
+            let resp = Frame::response(CMD_ESTOP, 2, ResultCode::Accepted, vec![]).unwrap();
+            assert_eq!(wire(&resp), from_hex(ESTOP_RESP));
+            let decoded = Frame::decode(&l2(&from_hex(ESTOP_RESP))).unwrap();
+            assert_eq!(decoded.result, Some(ResultCode::Accepted));
+            assert_eq!(parse_estop_response(&decoded.payload), Ok(()));
+        }
+
+        // 0x32 MOTOR_CTRL ----------------------------------------------------
+        const MOTOR_REQ: &str = "033203040142c8010503e8febd00";
+        const MOTOR_RESP: &str = "03b203010401f04c00";
+        const ERR_RANGE_RESP: &str = "08b206010901c1a100";
+
+        #[test]
+        fn motor_ctrl_frames_match_golden_bytes() {
+            let req = MotorCtrl { motor_id: 0, mode: 1, target: 100.0, timeout_ms: 1000 };
+            let frame = Frame::request(CMD_MOTOR_CTRL, 3, encode_motor_ctrl(req)).unwrap();
+            assert_eq!(wire(&frame), from_hex(MOTOR_REQ));
+            assert_eq!(parse_motor_ctrl(&frame.payload).unwrap(), req);
+
+            let ack = MotorCtrlAck { motor_id: 0, mode: 1 };
+            let frame = Frame::response(CMD_MOTOR_CTRL, 3, ResultCode::Accepted, encode_motor_ctrl_response(ack)).unwrap();
+            assert_eq!(wire(&frame), from_hex(MOTOR_RESP));
+            let decoded = Frame::decode(&l2(&from_hex(MOTOR_RESP))).unwrap();
+            assert_eq!(parse_motor_ctrl_response(&decoded.payload).unwrap(), ack);
+        }
+
+        /// `OutOfRange` still carries `motor_id | mode`, so the error text can
+        /// name the offending motor.
+        #[test]
+        fn motor_ctrl_out_of_range_keeps_the_echoed_id() {
+            let frame = Frame::response(
+                CMD_MOTOR_CTRL,
+                6,
+                ResultCode::OutOfRange,
+                encode_motor_ctrl_response(MotorCtrlAck { motor_id: 9, mode: 1 }),
+            )
+            .unwrap();
+            assert_eq!(wire(&frame), from_hex(ERR_RANGE_RESP));
+            let decoded = Frame::decode(&l2(&from_hex(ERR_RANGE_RESP))).unwrap();
+            assert_eq!(decoded.result, Some(ResultCode::OutOfRange));
+            assert_eq!(parse_motor_ctrl_response(&decoded.payload).unwrap().motor_id, 9);
+        }
+
+        /// Unknown-command replies use `cmd = 0x7F`, which is not a host
+        /// command: they only ever arrive from the device, so this checks the
+        /// L1 layer still round-trips the exact bytes.
+        #[test]
+        fn unknown_command_reply_passes_through_l1_unchanged() {
+            let raw = l2(&from_hex("06ff07081b6000"));
+            assert_eq!(raw, vec![0xFF, 0x07, 0x08]);
+            assert_eq!(framing::encode(&raw).unwrap(), from_hex("06ff07081b6000"));
+            assert!(Frame::decode(&raw).is_err(), "0x7F is not a host command");
+        }
+
+        // 0x33 SERVO_CTRL ----------------------------------------------------
+        const SERVO_REQ: &str = "033304034307010101030d7d00";
+        const SERVO_RESP: &str = "03b304010343070102f30100";
+
+        #[test]
+        fn servo_ctrl_frames_match_golden_bytes() {
+            let req = ServoCtrl { servo_id: SERVO_ID_BUCKET, angle_deg: 135.0, duration_ms: 0 };
+            let frame = Frame::request(CMD_SERVO_CTRL, 4, encode_servo_ctrl(req)).unwrap();
+            assert_eq!(wire(&frame), from_hex(SERVO_REQ));
+            assert_eq!(parse_servo_ctrl(&frame.payload).unwrap(), req);
+
+            let ack = ServoCtrlAck { servo_id: 0, clamped_deg: 135.0 };
+            let frame = Frame::response(CMD_SERVO_CTRL, 4, ResultCode::Accepted, encode_servo_ctrl_response(ack)).unwrap();
+            assert_eq!(wire(&frame), from_hex(SERVO_RESP));
+            let decoded = Frame::decode(&l2(&from_hex(SERVO_RESP))).unwrap();
+            assert_eq!(parse_servo_ctrl_response(&decoded.payload).unwrap(), ack);
+        }
+
+        // 0x34 CHASSIS_MOVE --------------------------------------------------
+        const CHASSIS_REQ: &str = "06340501434801034316010503e8313c00";
+        const CHASSIS_RESP: &str = "03b4050401443100";
+
+        #[test]
+        fn chassis_move_frames_match_golden_bytes() {
+            let req = ChassisMove { mode: CHASSIS_MODE_FORWARD, value: 200.0, speed: 150.0, timeout_ms: 1000 };
+            let frame = Frame::request(CMD_CHASSIS_MOVE, 5, encode_chassis_move(req)).unwrap();
+            assert_eq!(wire(&frame), from_hex(CHASSIS_REQ));
+            assert_eq!(parse_chassis_move(&frame.payload).unwrap(), req);
+
+            let ack = ChassisMoveAck { mode: 1 };
+            let frame = Frame::response(CMD_CHASSIS_MOVE, 5, ResultCode::Accepted, encode_chassis_move_response(ack)).unwrap();
+            assert_eq!(wire(&frame), from_hex(CHASSIS_RESP));
+            assert_eq!(parse_chassis_move_response(&Frame::decode(&l2(&from_hex(CHASSIS_RESP))).unwrap().payload).unwrap(), ack);
+        }
+
+        // 0x40 STATE pushes with the v1.3 reason codes ------------------------
+        #[test]
+        fn v13_state_reason_frames_match_golden_bytes() {
+            // (golden wire, state, reason)
+            let cases: [(&str, u8, u8); 6] = [
+                ("0240050102f92f00", DEVICE_STATE_IDLE, REASON_HOST_ESTOP),
+                ("0240050107a98a00", DEVICE_STATE_IDLE, REASON_LINK_WATCHDOG),
+                ("0240050108586500", DEVICE_STATE_IDLE, REASON_LOCAL_ESTOP),
+                ("024005061052cb00", DEVICE_STATE_FAULT, REASON_NO_ENCODER_FB),
+                ("024005061142ea00", DEVICE_STATE_FAULT, REASON_LIFT_STALL),
+                ("0240050612728900", DEVICE_STATE_FAULT, REASON_LIFT_SOFT_LIMIT),
+            ];
+            for (expected, state, reason) in cases {
+                let report = StateReport { state, reason };
+                let frame = Frame::device(CMD_STATE, encode_state_report(report)).unwrap();
+                assert_eq!(wire(&frame), from_hex(expected), "state {state} reason 0x{reason:02X}");
+                let decoded = Frame::decode(&l2(&from_hex(expected))).unwrap();
+                assert_eq!(parse_state_report(&decoded.payload).unwrap(), report);
+            }
+        }
+
+        // 0x41 TELEMETRY on the v1.3 channels ---------------------------------
+        #[test]
+        fn v13_telemetry_channels_match_golden_bytes() {
+            let cases: [(&str, Telemetry); 3] = [
+                (
+                    "02410210010603e8073f80010240010103404001034080010340a0010340c0010340e00103ce8500",
+                    Telemetry { ch: TELEM_CH_DIAG, ts_ms: 1000, values: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] },
+                ),
+                (
+                    "02410211010403e8050101010342c8010342c60103414801034220010339c600",
+                    Telemetry { ch: TELEM_CH_MOTOR, ts_ms: 1000, values: vec![0.0, 100.0, 99.0, 12.5, 40.0] },
+                ),
+                (
+                    "02410212010603e804430701034307010341200103412001032a2100",
+                    Telemetry { ch: TELEM_CH_SERVO, ts_ms: 1000, values: vec![135.0, 135.0, 10.0, 10.0] },
+                ),
+            ];
+            for (expected, telem) in cases {
+                assert_eq!(telem.values.len(), expected_value_count(telem.ch), "ch 0x{:02X}", telem.ch);
+                let frame = Frame::device(CMD_TELEMETRY, telem.encode().unwrap()).unwrap();
+                assert_eq!(wire(&frame), from_hex(expected), "ch 0x{:02X}", telem.ch);
+                let decoded = Frame::decode(&l2(&from_hex(expected))).unwrap();
+                assert_eq!(Telemetry::decode(&decoded.payload).unwrap(), telem);
+            }
+        }
+
+        fn expected_value_count(ch: u8) -> usize {
+            match ch {
+                TELEM_CH_DIAG => TELEM_CH_DIAG_VALUES,
+                TELEM_CH_MOTOR => TELEM_CH_MOTOR_VALUES,
+                TELEM_CH_SERVO => TELEM_CH_SERVO_VALUES,
+                other => panic!("unexpected v1.3 channel 0x{other:02X}"),
+            }
+        }
+
+        // HELLO v1.3 tail -----------------------------------------------------
+        const HELLO_V13: &str = "038101100103011112131415161718191a1b1c020101040103320101194f146578616d706c655f6361725f7761726d616e3339272600";
+
+        #[test]
+        fn hello_v13_tail_matches_golden_bytes() {
+            let info = HelloInfo {
+                proto_ver: PROTO_VER_V1_3,
+                state: 1,
+                uid: [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C],
+                fw_ver: 1,
+                pset_ver: 0x0103,
+                rate: 50,
+            };
+            let caps = HelloCaps { caps: 0x0000_004F, device_model: "example_car_warman39".into(), warning: None };
+            let frame = info.encode_frame_with_tail(1, &caps).unwrap();
+            assert_eq!(wire(&frame), from_hex(HELLO_V13));
+
+            let decoded = Frame::decode(&l2(&from_hex(HELLO_V13))).unwrap();
+            let (base, tail) = HelloInfo::decode_with_tail(&decoded).unwrap();
+            assert_eq!(base, info);
+            assert_eq!(tail, caps);
+            assert_eq!(tail.caps, CAP_ESTOP | CAP_MOTOR_CTRL | CAP_SERVO_CTRL | CAP_CHASSIS_DIFF | CAP_LIFT_AXIS);
+            assert!(tail.supports(CAP_ESTOP) && tail.supports(CAP_LIFT_AXIS));
+            assert!(!tail.supports(CAP_IMU_GYRO), "Example_Car has no gyro");
+            assert!(!tail.is_fallback());
+        }
+
+        /// Any absent or malformed tail degrades to `generic_v1_2`; the host
+        /// never refuses the link (appendix A §1).
+        #[test]
+        fn hello_tail_malformed_falls_back_without_refusing() {
+            let v12 = HelloInfo {
+                proto_ver: 0x0100,
+                state: 1,
+                uid: [0x22; 12],
+                fw_ver: 2,
+                pset_ver: 7,
+                rate: 50,
+            };
+            let tail_of = |proto_ver: u16, extra: &[u8]| {
+                let mut info = v12.clone();
+                info.proto_ver = proto_ver;
+                let mut payload = info.encode_frame(1).unwrap().payload;
+                payload.extend_from_slice(extra);
+                HelloInfo::parse_tail(&info, &payload)
+            };
+
+            let generic = HelloCaps::default();
+            assert_eq!(generic.caps, 0);
+            assert!(generic.device_model.is_empty());
+
+            // proto_ver < 0x0103 with no tail.
+            let got = tail_of(0x0100, &[]);
+            assert_eq!((got.caps, &got.device_model[..]), (0, ""));
+            assert_eq!(got.warning, Some(HelloTailWarning::NotV13));
+
+            // v1.3 but the tail never arrived.
+            let got = tail_of(PROTO_VER_V1_3, &[]);
+            assert_eq!(got.warning, Some(HelloTailWarning::Absent));
+
+            // v1.3 with a partial header (3 of 5 bytes).
+            let got = tail_of(PROTO_VER_V1_3, &[0x00, 0x00, 0x4F]);
+            assert_eq!(got.warning, Some(HelloTailWarning::Truncated { remaining: 3, model_len: 0 }));
+
+            // model_len > 32.
+            let mut extra = vec![0x00, 0x00, 0x00, 0x4F, 33];
+            extra.extend_from_slice(&[b'a'; 33]);
+            let got = tail_of(PROTO_VER_V1_3, &extra);
+            assert_eq!(got, HelloCaps { warning: Some(HelloTailWarning::ModelLenTooLong(33)), ..generic.clone() });
+
+            // remaining < 5 + model_len.
+            let got = tail_of(PROTO_VER_V1_3, &[0x00, 0x00, 0x00, 0x4F, 5, b'a', b'b', b'c']);
+            assert_eq!(got.warning, Some(HelloTailWarning::Truncated { remaining: 3, model_len: 5 }));
+
+            // Non-visible ASCII inside the model.
+            let got = tail_of(PROTO_VER_V1_3, &[0x00, 0x00, 0x00, 0x4F, 3, b'a', 0x1F, b'c']);
+            assert_eq!(got.warning, Some(HelloTailWarning::NonVisibleAscii(0x1F)));
+
+            // Every fallback keeps the v1.2 fields decodable and the link open.
+            for proto_ver in [0x0100u16, PROTO_VER_V1_3] {
+                let mut info = v12.clone();
+                info.proto_ver = proto_ver;
+                let frame = info.encode_frame(1).unwrap();
+                assert_eq!(HelloInfo::decode(&frame).unwrap(), info);
+                assert!(HelloInfo::decode_with_tail(&frame).unwrap().1.is_fallback());
+            }
+            assert_eq!(HelloTailWarning::NotV13.to_string(), "proto_ver < 0x0103, no caps tail");
+        }
+
+        #[test]
+        fn v13_commands_are_host_commands_and_actions_are_not_retried() {
+            for cmd in [CMD_ESTOP, CMD_MOTOR_CTRL, CMD_SERVO_CTRL, CMD_CHASSIS_MOVE] {
+                assert!(is_host_command(cmd), "0x{cmd:02X} must be a host command");
+                assert!(Frame::request(cmd, 1, vec![]).is_ok());
+                assert!(!is_device_command(cmd));
+            }
+            assert!(is_v13_motion_command(CMD_MOTOR_CTRL));
+            assert!(is_v13_nonidempotent(CMD_SERVO_CTRL));
+            assert!(!is_v13_nonidempotent(CMD_ESTOP), "ESTOP is idempotent and may be re-sent");
+            assert!(!is_host_command(0x7F));
+        }
+
+        #[test]
+        fn counters_wrap_and_unwrap_mod_2_24() {
+            assert_eq!(wrap_counter(0x0123_4567), 0x23_4567 as f32);
+            assert_eq!(wrap_counter(0x00FF_FFFF), 16_777_215.0);
+            assert_eq!(wrap_counter(0xFFFF_FFFF), 16_777_215.0);
+            assert_eq!(counter_delta(16_777_215.0, 3.0), 4.0, "delta across the wrap");
+            assert_eq!(counter_delta(10.0, 14.0), 4.0);
+            assert_eq!(counter_delta(10.0, 10.0), 0.0);
+        }
+
+        #[test]
+        fn v13_payload_lengths_are_fixed() {
+            assert_eq!(MOTOR_CTRL_LEN, encode_motor_ctrl(MotorCtrl { motor_id: 4, mode: 2, target: -1.5, timeout_ms: 0 }).len());
+            assert_eq!(SERVO_CTRL_LEN, encode_servo_ctrl(ServoCtrl { servo_id: 0, angle_deg: 0.0, duration_ms: 0 }).len());
+            assert_eq!(CHASSIS_MOVE_LEN, encode_chassis_move(ChassisMove { mode: 3, value: 0.0, speed: 0.0, timeout_ms: 0 }).len());
+            assert_eq!(ESTOP_LEN, encode_estop().len());
+            assert_eq!(parse_motor_ctrl(&[0; MOTOR_CTRL_LEN - 1]), Err(ProtocolError::Truncated));
+            assert_eq!(parse_servo_ctrl(&[0; SERVO_CTRL_LEN - 1]), Err(ProtocolError::Truncated));
+            assert_eq!(parse_chassis_move(&[0; CHASSIS_MOVE_LEN - 1]), Err(ProtocolError::Truncated));
         }
     }
 }
