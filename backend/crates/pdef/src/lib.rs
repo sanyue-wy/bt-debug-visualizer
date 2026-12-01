@@ -181,7 +181,7 @@ impl ModelTable {
             if p.display_name.is_empty() {
                 bad("显示名为空".into());
             }
-            if !p.min.is_finite() || !p.max.is_finite() || !(p.min < p.max) {
+            if !p.min.is_finite() || !p.max.is_finite() || p.min >= p.max {
                 bad(format!("范围不合法: min={} max={}", p.min, p.max));
             }
             if !p.step.is_finite() || p.step <= 0.0 {

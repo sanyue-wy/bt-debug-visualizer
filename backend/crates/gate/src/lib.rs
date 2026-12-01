@@ -4,6 +4,11 @@
 //! A lower layer may only tighten the layer above it; loosening is a fatal start-up error
 //! (3005) naming file, line and column. Rule files carry a `_header` whose `crc32` covers the
 //! canonical compact payload bytes; after any hand edit run `bt-debugd gate seal`.
+//!
+//! `GateError` is deliberately a wide, self-describing diagnostic (file paths, line/column,
+//! rule ids) that start-up code prints verbatim, so `clippy::result_large_err` is silenced for
+//! the crate rather than boxing the public error shape other crates depend on.
+#![allow(clippy::result_large_err)]
 
 use errors::{GATE_LOOSEN, GATE_RULE_PARSE, GATE_RULE_VIOLATION, GATE_SEAL_MISMATCH};
 use pdef::{ModelTable, ParamMeta};
@@ -14,6 +19,13 @@ use std::path::{Path, PathBuf};
 
 pub const HEADER_MAGIC: &str = "BTDG";
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// `0x32..0x34` motion limiting: the intersection of the device profile and the gate envelope.
+pub mod motion;
+pub use motion::{
+    effective_chassis_limit, effective_motor_limit, effective_servo_limit, is_never_limited, MotionDenied,
+    MotionTarget, MODE_STOP,
+};
 
 // ---------------------------------------------------------------------------
 // Rule model
@@ -1173,12 +1185,10 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            format!(
-                r#"{{"_header":{{"magic":"BTDG","schema_version":1,"payload_len":0,"crc32":0}},"payload":{{"rules":[
-                    {{"id":"a","type":"range","target":{{"all":true}},"min":0,"max":10}},
-                    {{"id":"b","type":"states","target":{{"group":"位置环"}},"allowed":["running","idle"],"direction":"write"}}
-                ]}}}}"#
-            ),
+            r#"{"_header":{"magic":"BTDG","schema_version":1,"payload_len":0,"crc32":0},"payload":{"rules":[
+                    {"id":"a","type":"range","target":{"all":true},"min":0,"max":10},
+                    {"id":"b","type":"states","target":{"group":"位置环"},"allowed":["running","idle"],"direction":"write"}
+                ]}}"#,
         )
         .unwrap();
 

@@ -26,6 +26,11 @@ use std::path::{Path, PathBuf};
 pub const MAGIC: &str = "BTDV";
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Migration callback: rewrites a payload read under an older `schema_version` in place, or
+/// reports why the migration could not be applied. Named so the public `load` signature and
+/// the private read path stay readable.
+pub type MigrationHook<'a> = dyn Fn(u32, &mut serde_json::Value) -> Result<(), String> + 'a;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("{path}: 写入失败: {message}（该槽旧文件保持不变）")]
@@ -149,7 +154,7 @@ fn parse_slot(text: &str) -> Result<(serde_json::Value, u32), String> {
 pub fn load(
     pair: &SlotPair,
     current_schema: u32,
-    migrate: Option<&dyn Fn(u32, &mut serde_json::Value) -> Result<(), String>>,
+    migrate: Option<&MigrationHook<'_>>,
 ) -> Result<ReadOutcome, StoreError> {
     let mut notes = Vec::new();
     let mut primary_reason = None;
@@ -208,7 +213,7 @@ fn finish(
     current_schema: u32,
     source: SlotSource,
     mut notes: Vec<StoreNote>,
-    migrate: Option<&dyn Fn(u32, &mut serde_json::Value) -> Result<(), String>>,
+    migrate: Option<&MigrationHook<'_>>,
 ) -> Result<ReadOutcome, StoreError> {
     if version > current_schema {
         return Err(StoreError::SchemaTooNew { path: pair.primary().to_path_buf(), found: version, supported: current_schema });
