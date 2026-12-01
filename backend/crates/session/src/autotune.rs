@@ -10,8 +10,11 @@
 //!   [`MotionTuner::on_telemetry`], command results via [`MotionTuner::on_result`] and time via
 //!   [`MotionTuner::on_tick`]; it executes every returned [`TuneCommand`] and persists
 //!   [`MotionTuner::fitted`] only after the operator confirms (`autotune.commit`).
-//! * **Step mode** — identification uses `0x32` `mode = 1` (speed) for both actuators: an open-loop
-//!   bump on the speed command, amplitude cycling `autotune.step_sizes`, direction alternating.
+//! * **Step mode** — identification uses `0x32` `mode = 1` (speed): an open-loop bump on the speed
+//!   command, amplitude cycling `autotune.step_sizes`, direction alternating. The mode is the
+//!   single [`identification_mode`] value, and `new` refuses a target motor that does not declare
+//!   it (Example_Car's lift accepts only 0/2, so lift identification needs position steps —
+//!   not yet implemented, refused up front rather than aborted mid-run).
 //! * **Fitting** — first-order-plus-dead-time `K e^{-Ls} / (τ s + 1)`: `K` from the step amplitude,
 //!   `L` from the first sample past 5 % of the total change, `τ` by least squares on `-ln(1-r)`.
 //!   Only samples inside the commanded **hold window** are used (after the stop the plant decays).
@@ -248,10 +251,22 @@ impl MotionTuner {
         if cfg.step_sizes.is_empty() {
             return Err(tune_refuse("自动整定未配置阶跃幅度（autotune.step_sizes 为空）"));
         }
-        if profile.motor(cfg.motor_id).is_none() {
+        let Some(motor) = profile.motor(cfg.motor_id) else {
             return Err(tune_refuse(format!(
                 "自动整定目标电机 motor_id={} 不在设备配置的 motors 中",
                 cfg.motor_id
+            )));
+        };
+        // Identification sends `0x32 mode = identification_mode()` at the target. If the negotiated
+        // profile does not declare that mode for this motor, the firmware answers `OutOfRange` /
+        // `Unsupported` (Example_Car's lift accepts only 0/2, so `mode = 1` is refused) and the run
+        // dies on its first command — after the mechanism may already have been commanded. Refuse
+        // here instead, where nothing has moved yet.
+        let ident_mode = identification_mode();
+        if !motor.modes.contains(&ident_mode) {
+            return Err(tune_refuse(format!(
+                "目标电机 motor_id={} 未声明识别所需的 mode={}（本机型声明的模式：{:?}）",
+                cfg.motor_id, ident_mode, motor.modes
             )));
         }
         match cfg.actuator {
@@ -521,7 +536,7 @@ impl MotionTuner {
         self.phase = if self.verify { TunePhase::Verifying } else { TunePhase::Stepping };
         vec![TuneCommand::MotorCtrl {
             motor_id: self.motor_id,
-            mode: MOTOR_MODE_SPEED,
+            mode: identification_mode(),
             target: self.step_target,
             timeout_ms: self.step_hold_ms.min(u16::MAX as u32) as u16,
         }]
@@ -644,6 +659,20 @@ impl MotionTuner {
 }
 
 /// The single rejection code path for a bad auto-tune launch (2007).
+/// The `0x32` mode the identification bump is sent with.
+///
+/// One source of truth: [`MotionTuner::emit_step`] sends it and [`MotionTuner::new`] refuses a run
+/// whose target motor does not declare it, so the precondition cannot drift from the wire format.
+///
+/// Speed (mode 1) suits the chassis wheels. It does **not** suit every actuator — Example_Car's
+/// lift answers modes 1/3 with `Unsupported` and accepts only 0 (stop) and 2 (position). A lift
+/// therefore has to fail closed at [`MotionTuner::new`] until position-step identification
+/// (mode 2, amplitudes already in `autotune.step_sizes` as mm) is implemented; silently sending
+/// the speed bump would only produce a mid-run abort on real hardware.
+fn identification_mode() -> u8 {
+    MOTOR_MODE_SPEED
+}
+
 fn tune_refuse(message: impl Into<String>) -> OpsError {
     OpsError::new(errors::ILLEGAL_VALUE, format!("自动整定前置条件不满足：{}", message.into()))
 }
@@ -751,6 +780,9 @@ mod tests {
         settle_ms: u32,
         soft_limit: Option<f32>,
         enabled: bool,
+        /// Declared `modes` of `motor_id = 4`. Defaults to the fixture's permissive set; a case
+        /// that wants `Example_Car`'s real lift (only stop/position) narrows it to `[0, 2]`.
+        lift_modes: &'static str,
     }
 
     impl Default for Spec {
@@ -763,6 +795,7 @@ mod tests {
                 settle_ms: 150,
                 soft_limit: None,
                 enabled: true,
+                lift_modes: "[0, 1, 2, 3]",
             }
         }
     }
@@ -772,6 +805,7 @@ mod tests {
             Some(v) => format!("{v}"),
             None => "null".to_string(),
         };
+        let lift_modes = spec.lift_modes;
         let json = format!(
             r#"{{
               "profile_version": 1,
@@ -794,7 +828,7 @@ mod tests {
                    "limits": {{ "speed_mmps": {{ "min": -400.0, "max": 400.0 }},
                                 "position_mm": {{ "min": 0.0, "max": 0.0 }},
                                 "open_loop_pct": {{ "min": -100.0, "max": 100.0 }} }}, "encoder_cpr": 330 }},
-                {{ "id": 4, "name": "lift", "kind": "lift", "modes": [0, 1, 2, 3], "unit": "mm/s",
+                {{ "id": 4, "name": "lift", "kind": "lift", "modes": {lift_modes}, "unit": "mm/s",
                    "limits": {{ "speed_mmps": {{ "min": -200.0, "max": 200.0 }},
                                 "position_mm": {{ "min": 0.0, "max": 300.0 }},
                                 "open_loop_pct": {{ "min": -30.0, "max": 30.0 }} }}, "encoder_cpr": 1000 }}
@@ -1096,6 +1130,21 @@ mod tests {
                 profile(&Spec { actuator: "lift", motor_id: 4, soft_limit: None, ..Spec::default() }),
                 TuneConfirm { wheels_off_ground: false, homed: true, start_mid_travel: true },
                 "lift without soft limit",
+            ),
+            (
+                // Every other lift precondition satisfied: the only thing wrong is that the motor
+                // does not accept the identification mode. `Example_Car`'s lift is exactly this
+                // (stop/position only, `mode = 1` answered `Unsupported`), so the run is refused
+                // here instead of aborting mid-run after the mechanism has been commanded.
+                profile(&Spec {
+                    actuator: "lift",
+                    motor_id: 4,
+                    soft_limit: Some(50.0),
+                    lift_modes: "[0, 2]",
+                    ..Spec::default()
+                }),
+                TuneConfirm { wheels_off_ground: false, homed: true, start_mid_travel: true },
+                "lift motor rejects the identification mode",
             ),
         ];
 

@@ -769,7 +769,7 @@ mod tests {
         { "id": 3, "name": "右后轮", "kind": "wheel", "modes": [0, 1, 3], "unit": "mm/s",
           "limits": { "speed_mmps": { "min": -400.0, "max": 400.0 }, "position_mm": { "min": 0.0, "max": 0.0 }, "open_loop_pct": { "min": -100.0, "max": 100.0 } },
           "encoder_cpr": 330, "inv_bit": 3 },
-        { "id": 4, "name": "升降", "kind": "lift", "modes": [0, 1, 2, 3], "unit": "mm/s",
+        { "id": 4, "name": "升降", "kind": "lift", "modes": [0, 2], "unit": "mm/s",
           "limits": { "speed_mmps": { "min": -80.0, "max": 80.0 }, "position_mm": { "min": 0.0, "max": 300.0 }, "open_loop_pct": { "min": -30.0, "max": 30.0 } } }
       ],
       "servos": [

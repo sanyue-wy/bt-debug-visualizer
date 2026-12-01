@@ -141,6 +141,41 @@ WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_met
 
 同时修正 `pdef/src/profile.rs` 中把 magic 写成 `BTDG` 的注释与一处测试（实为 `store::MAGIC = "BTDV"`）。
 
+### 5.5 固件钳位真相表对齐（来源：固件会话 `car`，`port_example_car.c` 为准）
+
+交付后与固件侧逐条对表（真机钳位规则），**动作路由、`mode` 语义、舵机钳位、错误码分层一致**；
+另有三处需要修正/记录的差异：
+
+1. **升降 `motor 4` 只接受 `mode ∈ {0(停), 2(位置)}`**，`1/3` 一律回 `2 (Unsupported)`；而样例
+   `config.sample/profiles/example_car_warman39.json` 原先声明 `[0,1,2,3]` —— 声明了固件不会
+   接受的模式。已改为 `[0,2]` 并同步 `pdef` 的规范样例（同一 payload 的另一份拷贝），重新封存为
+   `payload_len=4184 / crc32=0x4d6e4efa`，`ActiveProfile::load` 正常加载（`gate` 的 22 项测试
+   直接加载该文件，已复跑）。连带效果正确：`gate::motion` 与能力驱动的工作台据此只放行 停/位置。
+2. **升降整定的识别模式 fail-closed 前置拒绝**。`MotionTuner` 的辨识阶跃恒定用 `0x32 mode = 1`
+   （速度），升降不接受该模式 ⇒ 真机上第一帧即被拒，run 会在**已经下过指令之后**中止。现改为在
+   `MotionTuner::new` 就拒绝（`2007`，理由点名 `mode = 1`），且识别模式收敛为单一来源
+   `identification_mode()`（`emit_step` 发射与前置检查同源，不会各自漂移）。新增两条测试：
+   `autotune::tests::preconditions_refuse_with_2007` 的执行器用例，以及
+   `v13_actions::shipped_profile_lift_is_position_only_and_its_tune_is_refused_up_front`
+   （直接读**已封存的**样例 Profile，断言升降 `modes == [0,2]` 且 `new` 前置拒绝）。
+   **位置模式（`mode 2`）辨识尚未实现**，见 §7。
+3. **舵机越界是"钳位"而非"拒绝"**：固件把请求角钳到 `[0,270]` 并以 `clamped_deg` 回读；
+   上位机 `servo_request_angle` 同样钳位为上限、UI 采用回读值，与 `pdef` 注释
+   「Firmware clamp; the device answers with `clamped_deg`」一致 —— **双方同向，无需改动**。
+
+`car` 的两条口径确认，均已在实现中成立：
+
+- **`2002 / 3002` 只留在上位机本地、不上线缆**：二者是宿主侧拒绝码（限幅/门禁拒绝），
+  `v13_actions::caps_zero_rejects_all_four_actions_without_sending_bytes` 断言 `h.sent() == 0`，
+  §5.3 #2/#3 的 fail-closed 拒绝同样在发送点之前返回。
+- **`action_timeout_ms`（默认 250 ms）与固件 1500 ms 看门狗不是一层**：前者是主机侧非幂等动作的
+  **ACK 等待**上限（超时只报"可能已执行"，绝不重发）；后者是固件对**指令间隔**的看门狗。两者
+  不可互相替代，报告中不再混称。
+
+**未擅自修改**：固件轮速真实上限为 ±1000 mm/s，而样例 Profile 的**单轮**限幅是 ±400 mm/s，
+同一文件里**底盘** `max_speed_mmps` 却是 1000 mm/s（自身不自洽）。±400 更保守（安全侧），
+是否放宽到固件真实值属**机型能力决策**，留给机型负责人确认。
+
 ---
 
 ## 6. 验收证据
@@ -204,6 +239,11 @@ transport 14 + `sim_firmware` 9、bt-debugd（含 golden/AC）若干。
    未纳入本次门禁口径。
 5. **`1bb9906…d92b3ad` 前端 4 个提交**由 T4 在 worktree 内验证（`vue-tsc` + `build` 0 error），
    Lead 在合并后重跑了 `npm run build` 并做了 §6.3 的真实浏览器联调。
+6. **升降（及任何不接受 `mode 1` 的执行器）的位置模式整定未实现**：当前识别阶跃只有速度模式，
+   升降因此按 §5.5 #2 在 `autotune.start` 阶段被前置拒绝（行为正确、可解释，但**该机型升降整定
+   暂不可用**）。补做需要：以 `mode = 2` 发射位置阶跃（`autotune.step_sizes` 本就是 mm 量级、
+   软限位以 mm 计），并复核 FOPDT 拟合对位置阶跃响应的适用性与回零/行程中部保护的语义。
+7. **样例 Profile 轮速 ±400 与固件真实 ±1000 的取舍**（§5.5 末条）：保守值当前生效，未擅自放宽。
 
 ---
 
@@ -216,6 +256,8 @@ transport 14 + `sim_firmware` 9、bt-debugd（含 golden/AC）若干。
 - 标签之后另有安全加固提交（`DEBUG_VISION_ENABLE` 由 fail-open 改为显式 opt-in），只动构建配置，
   不触协议与金样。
 - 校验金样新旧请以 JSON 的 `source_sha` 字段为准。
+- 交付后 `car` 提供的**固件钳位真相表**（`port_example_car.c` 为准）已逐条对表，差异与修正见 §5.5；
+  其中升降 `modes` 收敛与升降整定前置拒绝是**上位机侧**改动，未动固件与金样。
 - 固件侧 `docs/BTDBG_SDK_PORTING_REPORT.md` 记录了 7 项已知偏差，其中与上位机相关者已在上文
   §5/§7 覆盖（畸形尾部回退、能力位语义、限幅保守值）。
 

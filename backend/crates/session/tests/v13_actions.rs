@@ -14,7 +14,7 @@ use protocol::{
 };
 use pdef::ModelTable;
 use session::ops::NO_RESULT_BYTE;
-use session::{Client, RetryPolicy, Session};
+use session::{Client, MotionTuner, RetryPolicy, Session, TuneConfirm};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -273,6 +273,31 @@ async fn telemetry_window_is_bounded_and_ordered() {
 /// Contract §4 铁律 5: the magnitude limiter is **fail-closed**. An actuator or `mode` the
 /// negotiated profile does not declare is refused before anything reaches the wire — never
 /// passed through with the raw value, which is what an unknown model would otherwise allow.
+/// The shipped `Example_Car` profile against the firmware clamp truth table: the lift accepts only
+/// stop (0) and position (2) — modes 1/3 are answered `2 (Unsupported)`. Since `MotionTuner`
+/// identifies with `0x32 mode = 1`, the lift run has to be refused up front, before the mechanism
+/// is commanded, rather than aborting on its first command mid-run (which is what actually happens
+/// on hardware, and is why the profile must not declare mode 1 for the lift either).
+#[test]
+fn shipped_profile_lift_is_position_only_and_its_tune_is_refused_up_front() {
+    let p = profile();
+    let lift = p.motor(4).expect("Example_Car declares motor 4 (升降)");
+    assert_eq!(lift.modes, vec![0u8, 2], "固件对升降只接受 0(停)/2(位置)");
+    assert!(!lift.modes.contains(&protocol::MOTOR_MODE_SPEED));
+
+    let confirm = TuneConfirm { wheels_off_ground: false, homed: true, start_mid_travel: true };
+    let err = match MotionTuner::new(&p, confirm) {
+        Ok(_) => panic!("升降整定必须前置拒绝，而不是中途中止"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code, errors::ILLEGAL_VALUE);
+    assert!(
+        err.message.contains("mode=1"),
+        "拒绝理由必须点明识别模式不可用：{}",
+        err.message
+    );
+}
+
 #[tokio::test]
 async fn undeclared_actuator_or_mode_is_refused_before_the_wire() {
     let mut h = Harness::with_caps(
