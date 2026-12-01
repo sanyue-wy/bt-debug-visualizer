@@ -75,6 +75,24 @@ impl MotionDenied {
     }
 }
 
+/// Why a motion command was refused, in the operator's words. The host puts this straight into
+/// the WS error payload, so it names the actuator and the mode rather than an internal variant.
+impl std::fmt::Display for MotionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MotionDenied::UnknownTarget { target } => {
+                write!(f, "该机型未定义执行器 {target:?}，拒绝下发运动指令")
+            }
+            MotionDenied::ModeNotAccepted { target, mode } => {
+                write!(f, "执行器 {target:?} 不接受模式 {mode}，拒绝下发")
+            }
+            MotionDenied::NoIntersection { target, mode } => {
+                write!(f, "Profile 与门禁在 {target:?} 模式 {mode} 上无交集，拒绝下发")
+            }
+        }
+    }
+}
+
 /// `true` when `mode` must never be refused by the limiter: `mode = 0` (stop). `CMD_ESTOP
 /// (0x31)` is not a magnitude command, so it is never routed here at all.
 pub const fn is_never_limited(mode: u8) -> bool {

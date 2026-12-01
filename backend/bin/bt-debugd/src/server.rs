@@ -847,7 +847,10 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
                 reply.bad("motor.ctrl", "缺少 mode");
                 return;
             };
-            let target = arg_f32(&msg, "target").unwrap_or(0.0);
+            let Some(target) = arg_f32(&msg, "target") else {
+                reply.bad("motor.ctrl", "缺少 target（或不是有限数值）");
+                return;
+            };
             let timeout_ms = arg_u16(&msg, "timeoutMs").unwrap_or(0);
             spawn_host(app, reply.clone(), "motor.ctrl", move |a| async move {
                 a.host.motor_ctrl(motor_id, mode, target, timeout_ms).await
@@ -872,8 +875,10 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
                 reply.bad("chassis.move", "缺少 mode");
                 return;
             };
-            let value = arg_f32(&msg, "value").unwrap_or(0.0);
-            let speed = arg_f32(&msg, "speed").unwrap_or(0.0);
+            let (Some(value), Some(speed)) = (arg_f32(&msg, "value"), arg_f32(&msg, "speed")) else {
+                reply.bad("chassis.move", "缺少 value/speed（或不是有限数值）");
+                return;
+            };
             let timeout_ms = arg_u16(&msg, "timeoutMs").unwrap_or(0);
             spawn_host(app, reply.clone(), "chassis.move", move |a| async move {
                 a.host.chassis_move(mode, value, speed, timeout_ms).await
@@ -1275,8 +1280,18 @@ fn arg_u16(msg: &serde_json::Value, key: &str) -> Option<u16> {
     msg.get(key)?.as_u64().map(|v| v.min(u16::MAX as u64) as u16)
 }
 
+/// A **motion magnitude** (`target`, `value`, `speed`, `angleDeg`). Deliberately stricter than
+/// [`arg_u8`]: `None` for a missing field or a non-finite number, so the caller answers
+/// `reply.bad(..)` instead of substituting a default that would move an actuator. (`serde_json`
+/// parses an overflowing literal such as `1e400` as `inf`, which is why finiteness is checked
+/// before the cast.)
 fn arg_f32(msg: &serde_json::Value, key: &str) -> Option<f32> {
-    msg.get(key)?.as_f64().map(|v| v as f32)
+    let value = msg.get(key)?.as_f64()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let value = value as f32;
+    value.is_finite().then_some(value)
 }
 
 /// One pending WS request. The reply echoes `rid` so concurrent commands cannot be mixed up.

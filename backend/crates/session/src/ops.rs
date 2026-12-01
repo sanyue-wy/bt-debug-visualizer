@@ -14,7 +14,7 @@ use crate::assoc::{CallReport, Client, ClientError, RequestClass, RetryPolicy};
 use crate::paramset::{ChangeEntry, ChangeResult, ParamSet};
 use device::DeviceState;
 use gate::Gate;
-use pdef::{Access, ActiveProfile, DType, LimitRange, ModelTable, MotorLimits, ParamMeta, TelemetryFieldKind};
+use pdef::{Access, ActiveProfile, DType, LimitRange, ModelTable, ParamMeta, TelemetryFieldKind};
 use protocol::{
     encode_chassis_move, encode_estop, encode_get, encode_list_request, encode_motor_ctrl,
     encode_pset_version, encode_report_rate, encode_servo_ctrl, encode_set, encode_zero_calib,
@@ -148,6 +148,13 @@ fn client_error(e: ClientError) -> OpsError {
 
 fn protocol_error(e: protocol::ProtocolError) -> OpsError {
     OpsError::new(e.code(), e.to_string())
+}
+
+/// Turn a `gate::motion` refusal into the WS error the UI shows. The code comes from the gate
+/// layer itself (2002 downstream range / mode, 3002 gate violation), so the frontend table needs
+/// no new entry (contract §4 铁律 5; 严禁新造码).
+fn motion_refused(denied: gate::motion::MotionDenied) -> OpsError {
+    OpsError::new(denied.code(), denied.to_string())
 }
 
 /// Failure modes of the single-item LIST sweep (appendix A v1.2 §7).
@@ -1224,76 +1231,55 @@ impl Session {
         lat
     }
 
-    /// `0x32` clamp: the pdef profile range intersected with the runtime (gate) range. The
-    /// gate-side intersection is supplied by T1 in the `gate` crate; until it lands the neutral
-    /// (unbounded) range is used, so the clamp matches the profile exactly.
-    fn clamp_motor(&self, id: u8, mode: u8, target: f32) -> f32 {
-        if mode == 0 {
-            return target; // stop: no magnitude to clamp
-        }
-        let gate = LimitRange::new(f32::NEG_INFINITY, f32::INFINITY);
-        if let Some(r) = self.profile.effective_limits(id, mode, gate) {
-            if r.is_sane() {
-                return r.clamp(target);
-            }
-        }
-        // Unknown model (no profile file): appendix A v1.3 §3 conservative ceilings.
-        let cons = MotorLimits::conservative();
-        match mode {
-            1 => cons.speed_mmps.clamp(target),
-            2 => cons.position_mm.clamp(target),
-            3 => cons.open_loop_pct.clamp(target),
-            _ => target,
-        }
+    /// The gate-side motion envelope. The loaded `config/gate/*` layers carry no motion
+    /// magnitudes yet (`gate::motion` module docs), so the envelope is unbounded and the profile
+    /// bound alone applies — but every refusal and the conservative unknown-model ceilings live
+    /// in `gate::motion`, so tightening the gate files later needs no change here.
+    fn motion_gate_envelope(&self) -> LimitRange {
+        LimitRange::new(f32::NEG_INFINITY, f32::INFINITY)
+    }
+
+    /// `0x32` clamp: `Profile ∩ gate` (stricter wins), fail-closed.
+    ///
+    /// `gate::motion::effective_motor_limit` refuses an id the profile does not define, a `mode`
+    /// the axis does not accept, and an empty intersection — the raw target is never passed
+    /// through for an unrecognised mode or an unknown model (contract §4 rule 5).
+    fn clamp_motor(&self, id: u8, mode: u8, target: f32) -> Result<f32, OpsError> {
+        gate::motion::effective_motor_limit(&self.profile, id, mode, self.motion_gate_envelope())
+            .map(|range| range.clamp(target))
+            .map_err(motion_refused)
     }
 
     /// `0x33`: refuse an angle outside the profile's `request_deg` before sending.
+    ///
+    /// A servo the profile does not declare is refused rather than clamped: with no declared
+    /// window there is no safe angle to guess (contract §4 rule 5).
     fn servo_request_angle(&self, id: u8, angle: f32) -> Result<f32, OpsError> {
-        match self.profile.servo(id) {
-            Some(s) if s.request_deg.is_sane() => {
-                if s.request_deg.contains(angle) {
-                    Ok(angle)
-                } else {
-                    Err(OpsError::new(
-                        errors::DOWNSTREAM_OUT_OF_RANGE,
-                        format!(
-                            "请求角度 {angle} 超出舵机 {id} 允许范围 [{}, {}]",
-                            s.request_deg.min, s.request_deg.max
-                        ),
-                    ))
-                }
-            }
-            _ => Ok(angle),
-        }
+        gate::motion::effective_servo_limit(&self.profile, id, self.motion_gate_envelope())
+            .map(|range| range.clamp(angle))
+            .map_err(motion_refused)
     }
 
-    /// `0x34` magnitude clamp (forward/turn/strafe); skipped for the generic profile.
-    fn clamp_chassis_value(&self, mode: u8, value: f32) -> f32 {
-        if self.profile.is_generic() {
-            return value;
-        }
-        let c = &self.profile.chassis;
-        let lim = match mode {
-            1 => c.max_distance_mm,
-            2 => c.max_turn_deg,
-            3 => c.max_strafe_mm,
-            _ => return value,
-        };
-        if lim > 0.0 {
-            value.clamp(-lim, lim)
-        } else {
-            value
-        }
+    /// `0x34` magnitude clamp (forward/turn/strafe), fail-closed like `clamp_motor`.
+    ///
+    /// An unknown model is bounded by the conservative ±200 magnitude and is assumed
+    /// differential, so `mode = 3` (strafe) is refused rather than guessed.
+    fn clamp_chassis_value(&self, mode: u8, value: f32) -> Result<f32, OpsError> {
+        gate::motion::effective_chassis_limit(&self.profile, mode, self.motion_gate_envelope())
+            .map(|range| range.clamp(value))
+            .map_err(motion_refused)
     }
 
-    /// `0x34` speed clamp; skipped for the generic profile.
+    /// `0x34` speed clamp: the profile's `chassis.speed_mmps`, or the conservative ±200 mm/s for
+    /// an unknown model — never the raw value (contract §4 rule 5).
     fn clamp_chassis_speed(&self, speed: f32) -> f32 {
-        if self.profile.is_generic() {
-            return speed;
-        }
-        let r = self.profile.chassis.speed_mmps;
-        if r.is_sane() && r.max > 0.0 {
-            r.clamp(speed)
+        let range = if self.profile.is_generic() {
+            pdef::LimitRange::new(-pdef::UNKNOWN_MODEL_MAX_SPEED_MMPS, pdef::UNKNOWN_MODEL_MAX_SPEED_MMPS)
+        } else {
+            self.profile.chassis.speed_mmps
+        };
+        if range.is_sane() && range.max > 0.0 {
+            range.clamp(speed)
         } else {
             speed
         }
@@ -1361,7 +1347,7 @@ impl Session {
         F: FnMut(&[u8]) -> Result<(), String>,
     {
         self.action_caps_gate(CMD_MOTOR_CTRL)?;
-        let clamped = self.clamp_motor(id, mode, target);
+        let clamped = self.clamp_motor(id, mode, target)?;
         let payload = encode_motor_ctrl(MotorCtrl { motor_id: id, mode, target: clamped, timeout_ms });
         let (report, latency) = self.timed_action(CMD_MOTOR_CTRL, payload, Some(TELEM_CH_MOTOR), send).await;
         let mut outcome = match report.result {
@@ -1428,7 +1414,7 @@ impl Session {
         F: FnMut(&[u8]) -> Result<(), String>,
     {
         self.action_caps_gate(CMD_CHASSIS_MOVE)?;
-        let value = self.clamp_chassis_value(mode, value);
+        let value = self.clamp_chassis_value(mode, value)?;
         let speed = self.clamp_chassis_speed(speed);
         let payload = encode_chassis_move(ChassisMove { mode, value, speed, timeout_ms });
         let (report, latency) = self.timed_action(CMD_CHASSIS_MOVE, payload, Some(TELEM_CH_DIAG), send).await;

@@ -385,8 +385,12 @@ impl Actor {
         );
         let mut view = crate::v13::action_view(&outcome);
         if cmd == CMD_ESTOP {
+            // Contract §2 promises `ok: true` for a stop that *went out*, acknowledged or not —
+            // the UI reads "已发送" and `unconfirmed` carries the doubt. This promotes the sent
+            // state, it does not blanket-override: a transport failure returned `Err` above, and
+            // a future third outcome stays `ok: false`.
             if let Some(obj) = view.as_object_mut() {
-                obj.insert("ok".into(), json!(true));
+                obj.insert("ok".into(), json!(outcome.ok || outcome.unconfirmed));
                 obj.insert("source".into(), json!(source));
             }
         }
@@ -530,8 +534,19 @@ impl Actor {
                     return Err(OpsError::new(errors::ILLEGAL_VALUE, "当前没有整定任务"));
                 };
                 let run_id = run.run_id;
-                if !matches!(run.tuner.status().phase, TunePhase::Done | TunePhase::Aborted) {
-                    return Err(OpsError::new(errors::ILLEGAL_VALUE, "整定尚未结束，暂不能提交"));
+                // Only a run that actually completed may be persisted: a run that aborted
+                // (overshoot / feedback lost / soft limit / cancel) has already had its rollback
+                // written, and committing its partial gains — especially to Flash — would store
+                // exactly the constants the abort rejected.
+                match run.tuner.status().phase {
+                    TunePhase::Done => {}
+                    TunePhase::Aborted => {
+                        return Err(OpsError::new(
+                            errors::ILLEGAL_VALUE,
+                            "本次整定已中止（超调/反馈中断/软限位/取消），中止轮的参数不可提交",
+                        ));
+                    }
+                    _ => return Err(OpsError::new(errors::ILLEGAL_VALUE, "整定尚未结束，暂不能提交")),
                 }
                 let fitted = run.tuner.fitted();
                 let profile = self.session.profile.clone();
@@ -1060,7 +1075,17 @@ pub fn spawn(
     });
 
     tokio::spawn(async move {
-        while let Some(cmd) = rx.recv().await {
+        // Commands pulled out of the channel to let a `0x31` estop jump ahead of them. They keep
+        // their relative order and run immediately after the stop.
+        let mut deferred: std::collections::VecDeque<HostCmd> = std::collections::VecDeque::new();
+        loop {
+            let cmd = match deferred.pop_front() {
+                Some(cmd) => cmd,
+                None => match rx.recv().await {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+            };
             macro_rules! answer {
                 ($reply:expr, $result:expr) => {{
                     let result: HostResult = $result;
@@ -1403,6 +1428,13 @@ pub fn spawn(
                 // never overlap another device request. The capability gate is not re-checked
                 // here: `Session` consults `caps_allow` at the single send point (rule 1).
                 HostCmd::Estop { source, reply } => {
+                    // Contract §4 rule 3: the stop must not sit behind commands that have not
+                    // started. Everything already queued is pulled out and run *after* it, in its
+                    // original order. The one command that can still be ahead is the request in
+                    // flight, bounded by `profile.action_timeout_ms`.
+                    while let Ok(next) = rx.try_recv() {
+                        deferred.push_back(next);
+                    }
                     let mut es = actor.estop_sender();
                     let result = actor.session.estop(&mut es).await;
                     let out = actor.finish_action(source, CMD_ESTOP, result);

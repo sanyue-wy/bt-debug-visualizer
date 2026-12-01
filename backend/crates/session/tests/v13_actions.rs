@@ -9,8 +9,8 @@ use errors::UNSUPPORTED_PARAM;
 use framing::Deframer;
 use protocol::{
     encode_motor_ctrl_response, encode_servo_ctrl_response, parse_motor_ctrl, parse_servo_ctrl,
-    Frame, HelloCaps, MotorCtrlAck, ResultCode, ServoCtrlAck, CAP_ESTOP, CAP_MOTOR_CTRL,
-    CAP_SERVO_CTRL, CMD_ESTOP, CMD_MOTOR_CTRL, CMD_PING, CMD_SERVO_CTRL,
+    Frame, HelloCaps, MotorCtrlAck, ResultCode, ServoCtrlAck, CAP_CHASSIS_DIFF, CAP_CHASSIS_MECANUM,
+    CAP_ESTOP, CAP_MOTOR_CTRL, CAP_SERVO_CTRL, CMD_ESTOP, CMD_MOTOR_CTRL, CMD_PING, CMD_SERVO_CTRL,
 };
 use pdef::ModelTable;
 use session::ops::NO_RESULT_BYTE;
@@ -26,6 +26,18 @@ fn table() -> ModelTable {
     let text = std::fs::read_to_string(&path).expect("sample table");
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     serde_json::from_value(v["payload"].clone()).expect("payload")
+}
+
+/// The model profile the harness runs against: the sealed `Example_Car` sample, unwrapped and
+/// parsed as a payload. Declares wheels 0..3 (modes 0/1/3, ±400 mm/s), the lift and servo 0
+/// (request window 0..270 deg), which is what the action tests below send to.
+fn profile() -> pdef::ActiveProfile {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../config.sample/profiles/example_car_warman39.json");
+    let text = std::fs::read_to_string(&path).expect("sample profile");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let payload = if value.get("payload").is_some() { value["payload"].clone() } else { value };
+    serde_json::from_value(payload).expect("profile payload")
 }
 
 /// A mock link: `handler` turns each decoded request into the response frames to inject
@@ -63,6 +75,10 @@ impl Harness {
         });
         let mut session = Session::new(client, table(), None);
         session.hello_caps = HelloCaps { caps, ..HelloCaps::default() };
+        // The negotiated profile, exactly as HELLO would install it. The limiter is fail-closed
+        // (contract §4 铁律 5), so a test that sends a motion command needs the profile that
+        // declares that actuator — an undeclared id is a refusal, not a pass-through.
+        session.profile = profile();
         Self { session, tx, total, cmds, _mock }
     }
 
@@ -252,4 +268,28 @@ async fn telemetry_window_is_bounded_and_ordered() {
     assert_eq!(win.first().unwrap().0, 600u32 - 512, "oldest samples are dropped");
     assert_eq!(win.last().unwrap().0, 599);
     assert!(h.session.telemetry_window(0x7f, 10).is_empty());
+}
+
+/// Contract §4 铁律 5: the magnitude limiter is **fail-closed**. An actuator or `mode` the
+/// negotiated profile does not declare is refused before anything reaches the wire — never
+/// passed through with the raw value, which is what an unknown model would otherwise allow.
+#[tokio::test]
+async fn undeclared_actuator_or_mode_is_refused_before_the_wire() {
+    let mut h = Harness::with_caps(
+        CAP_MOTOR_CTRL | CAP_SERVO_CTRL | CAP_CHASSIS_DIFF | CAP_CHASSIS_MECANUM,
+        |_req| Vec::new(),
+    );
+    let mut send = h.sender();
+
+    // Wheel 0 accepts modes 0/1/3: mode 2 is the lift's position loop, so a wheel never gets it.
+    let err = h.session.motor_ctrl(0, 2, 10.0, 0, &mut send).await.unwrap_err();
+    assert_eq!(err.code, errors::DOWNSTREAM_OUT_OF_RANGE);
+    // Servo 7 is not in the profile even though the capability bit is set.
+    let err = h.session.servo_ctrl(7, 10.0, 0, &mut send).await.unwrap_err();
+    assert_eq!(err.code, errors::DOWNSTREAM_OUT_OF_RANGE);
+    // The chassis is a differential base: mode 3 (strafe) is mecanum-only.
+    let err = h.session.chassis_move(3, 10.0, 100.0, 0, &mut send).await.unwrap_err();
+    assert_eq!(err.code, errors::DOWNSTREAM_OUT_OF_RANGE);
+
+    assert_eq!(h.sent(), 0, "a refused action never reaches the transport");
 }
