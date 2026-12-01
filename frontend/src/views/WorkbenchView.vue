@@ -74,23 +74,12 @@ const channels = computed<ChanView[]>(() => {
   }))
 })
 
-const activeCh = ref<number | null>(null)
-watch(
-  channels,
-  (list) => {
-    if (!list.length) {
-      activeCh.value = null
-      return
-    }
-    if (activeCh.value == null || !list.some((c) => c.ch === activeCh.value)) activeCh.value = list[0].ch
-  },
-  { immediate: true },
-)
-
+/** Channels the operator has subscribed to via `telemetry.subscribe` (starts empty). */
+const subscribed = ref<number[]>([])
 const channelBusy = ref(false)
 async function toggleChannel(ch: number) {
-  const list = channels.value.map((c) => c.ch)
-  const next = list.includes(ch) ? list.filter((x) => x !== ch) : [...list, ch]
+  const next = subscribed.value.includes(ch) ? subscribed.value.filter((x) => x !== ch) : [...subscribed.value, ch]
+  subscribed.value = next
   channelBusy.value = true
   try {
     await dev.subscribeTelemetry(next)
@@ -178,9 +167,12 @@ async function chassisMove(mode: number) {
 }
 
 /** Action buttons blur after click so a stray Space never re-fires them. */
+function blurEv(ev: MouseEvent) {
+  ;(ev.currentTarget as HTMLElement | null)?.blur()
+}
 function onChassis(mode: number, ev: MouseEvent) {
   void chassisMove(mode)
-  ;(ev.currentTarget as HTMLElement | null)?.blur()
+  blurEv(ev)
 }
 function onReportRate(ev: MouseEvent) {
   void dev.setRate(rateHz.value)
@@ -303,7 +295,7 @@ onMounted(() => {
         <h1>工作台</h1>
         <p>按 <code>hello.profile</code> 与 <code>telemetry_meta</code> 动态生成：标签、单位、通道、执行器与安全前置条件全部来自设备协商，接入新机型不需改代码。</p>
       </div>
-      <button class="btn" :disabled="!dev.connected" @click="dev.loadProfile()">刷新 Profile</button>
+      <button class="btn" :disabled="!dev.connected" @click="dev.loadProfile(); blurEv($event)">刷新 Profile</button>
     </header>
 
     <div v-if="dev.capsFallback" class="banner warn">
@@ -340,11 +332,13 @@ onMounted(() => {
       </header>
       <div class="body">
         <div v-if="channels.length" class="chgrid">
-          <article v-for="c in channels" :key="c.ch" class="chan" :class="{ on: c.ch === activeCh }" @click="activeCh = c.ch">
+          <article v-for="c in channels" :key="c.ch" class="chan" :class="{ on: subscribed.includes(c.ch) }">
             <header class="ch-h">
               <b>ch 0x{{ c.ch.toString(16).padStart(2, '0') }}</b>
               <span>{{ c.label }}</span>
-              <button class="mini-btn" :disabled="channelBusy" @click.stop="toggleChannel(c.ch)">订阅</button>
+              <button class="mini-btn" :disabled="channelBusy" @click.stop="toggleChannel(c.ch); blurEv($event)">
+                {{ subscribed.includes(c.ch) ? '已订阅' : '订阅' }}
+              </button>
             </header>
             <ul class="fields">
               <li v-for="f in c.fields" :key="f.key">
@@ -439,7 +433,7 @@ onMounted(() => {
           </div>
         </div>
         <footer class="ffoot">
-          <button class="btn primary" :disabled="!dev.connected || profileBusy || !sharedIds.length" @click="applyShared">
+          <button class="btn primary" :disabled="!dev.connected || profileBusy || !sharedIds.length" @click="applyShared(); blurEv($event)">
             {{ profileBusy ? '下发中…' : '仅下发共享调参' }}
           </button>
           <span class="mini">本车标定项不会随档案下发，避免把另一台车的机械零偏带过来。</span>
@@ -455,8 +449,8 @@ onMounted(() => {
           <div class="at-controls">
             <span class="ro-inline">执行器 <b>{{ actuatorName(actuator) }}</b></span>
             <span class="ro-inline">电机 id <b class="mono">{{ autotune?.motorId ?? '—' }}</b></span>
-            <button class="btn primary" :disabled="autotuneRunning" @click="startAutotune">开始整定</button>
-            <button class="btn danger" :disabled="!autotuneRunning" @click="dev.autotuneCancel()">取消（回滚本轮）</button>
+            <button class="btn primary" :disabled="autotuneRunning" @click="startAutotune(); blurEv($event)">开始整定</button>
+            <button class="btn danger" :disabled="!autotuneRunning" @click="dev.autotuneCancel(); blurEv($event)">取消（回滚本轮）</button>
           </div>
 
           <div class="at-progress">
@@ -471,7 +465,7 @@ onMounted(() => {
 
           <div class="at-commit" v-if="autotuneDone">
             <label class="chk"><input type="checkbox" v-model="saveToFlash" /> 保存至 Flash（不勾选则只写 RAM）</label>
-            <button class="btn primary" @click="commitAutotune">应用整定结果</button>
+            <button class="btn primary" @click="commitAutotune(); blurEv($event)">应用整定结果</button>
           </div>
 
           <p class="mini">

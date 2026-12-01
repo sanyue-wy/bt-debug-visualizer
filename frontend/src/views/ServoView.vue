@@ -260,6 +260,12 @@ function ctrlPreset(slot: CSlot, value: number) {
   void commitCtrl(slot)
 }
 
+/** Action buttons blur after click so a stray Space never re-fires them. */
+function presetClick(slot: CSlot, value: number, ev: MouseEvent) {
+  ctrlPreset(slot, value)
+  ;(ev.currentTarget as HTMLElement | null)?.blur()
+}
+
 function ctrlResultText(slot: CSlot): string {
   const a = ctrlResults[slot.servoId]
   if (!a) return ''
@@ -368,7 +374,7 @@ onBeforeUnmount(() => {
                   :key="q"
                   class="chip"
                   :class="{ on: ctrlAngles[slot.servoId] === q }"
-                  @click="ctrlPreset(slot, q)"
+                  @click="presetClick(slot, q, $event)"
                 >
                   {{ q }}
                 </button>

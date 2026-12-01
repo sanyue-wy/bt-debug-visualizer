@@ -94,13 +94,29 @@ errors ──┬─ framing ──┬─ transport ─┐
 
 | 路径 | 作用 |
 |---|---|
-| `src/views/` | 总览 / 电机 PID / 陀螺仪 / 整车 / 舵机 / 参数集与版本 / 日志 / 设置 |
+| `src/views/` | 总览 / **工作台（v1.3 能力驱动）** / 电机 PID / 陀螺仪 / 整车 / 舵机 / 参数集与版本 / 日志 / 设置 |
 | `src/api/ws.ts` | WS 客户端：`rid` 关联、指数退避重连（1 s→10 s）、关闭时拒绝未决请求 |
 | `src/api/http.ts` | 文件型接口：日志列表/导出、调试环 |
-| `src/stores/device.ts` | 唯一的 Pinia store，聚合状态、参数、遥测与事件 |
+| `src/stores/device.ts` | 唯一的 Pinia store，聚合状态、参数、遥测、事件与 v1.3 动作（能力位门禁的唯一发送点） |
 | `src/components/` | `LiveChart`（uPlot）、`GroupPanel`、`ParamRow`、`Toasts`、`ConfirmDialog` |
 | `src/utils/` | `lttb.ts` 抽稀、`params.ts` 校验与格式化 |
-| `src/types/protocol.ts` | 与 Rust 端 serde camelCase 对齐的线协议类型 |
+| `src/types/protocol.ts` | 与 Rust 端 serde camelCase 对齐的线协议类型（含 `ProfileView`/`ActionView` 与能力位常量） |
+
+### v1.3 平台能力（前端）
+
+- **顶栏**：红色急停按钮绑定 `estop`（`capsFallback` / 无 `CAP_ESTOP` 时可见但置灰并提示「当前固件不支持」），
+  支持 `Esc`（捕获阶段监听 + `preventDefault`）；动作按钮点击后强制 `blur()`；显示纯 PING RTT 与三段延迟
+  （`sentToAckMs`/`ackToMotionMs`/`sentToMotionMs`）以及 `linkType`（如 `BLE (BT24)`/`串口`）。
+- **姿态**：`ok:false` 走既有错误码表与提示组件；`ActionView.unconfirmed == true` 显示「未确认，可能已执行」而非失败。
+- **能力门禁**：任何 `0x31..0x34` 的发出都经 `store.capsAllow(cmd)`（`caps = 0` 一律拒绝并回 `2008`/`3002`）——唯一发送点。
+- **工作台**：标签/单位/通道/字段来自 `hello.profile` 与 `telemetry_meta`（零机型硬编码）；
+  单电机闭环复用 `LiveChart`，误差 `setpoint − measured` 由前端按字段 `kind` 配对计算；整车面板按钮互斥、
+  未应答前置灰、按 `display_unit` 自动 `mm↔cm`；无 `CAP_IMU_GYRO` 时提示「无陀螺仪/航向为编码器推算」；
+  UID 档案跨机下发默认只勾选 `params.shared`、跳过 `perUnitCalib`。
+- **自整定**：读 `profile.autotune`，确认框文案随执行器切换（底盘「车轮离地」/升降「已回零且位于行程中部、上下无障碍」），
+  1 Hz 轮询进度，`autotune.commit` 提供「保存至 Flash」二次确认（不勾选只写 RAM）。
+
+> 新增机型**不需要改代码**：见 [`docs/ADD_NEW_DEVICE.md`](docs/ADD_NEW_DEVICE.md)（Profile + reason + telemetry 的完整步骤与 `bt-debugd seal`）。
 
 ### 配置与运行时文件
 
@@ -112,6 +128,7 @@ errors ──┬─ framing ──┬─ transport ─┐
 ├─ settings/    performance.json（超时/重试/批次/预算等阈值）
 ├─ reason/      原因码表 <型号>.json（seal）
 ├─ telemetry/   遥测通道表 <型号>.json（seal）
+├─ profiles/    设备机型 Profile <device_model>.json（seal；v1.3 起纳入一致性与 CRC32 校验）
 └─ logs/        持久日志（导出 zip 的来源）
 
 %LOCALAPPDATA%\bt-debug-visualizer\runtime.json
@@ -131,7 +148,7 @@ errors ──┬─ framing ──┬─ transport ─┐
 | Cookie | `HttpOnly` + `SameSite=Strict`，前端 JS 读不到 |
 | Origin 白名单 | WS 握手校验来源，阻止跨站页面连本地后端 |
 | 文件权限 | `runtime.json` 尽量 ACL 收紧到当前用户（best effort，失败不致命） |
-| 配置完整性 | pdef/reason/telemetry/gate 全部 CRC32 seal，篡改即拒绝启动 |
+| 配置完整性 | pdef/reason/telemetry/profiles/gate 全部 CRC32 seal，篡改即拒绝启动 |
 
 ## 交给 AI 的入口
 1. 先读 `docs/AGENT_PROMPT.md`（执行提示词：选型、协议语义、阶段任务、验收标准）。
@@ -150,9 +167,12 @@ frontend/             Vue 3 + Vite + TS 骨架（已能 pnpm build），tokens.c
 backend/              Rust workspace：L1 framing、L2 protocol、transport（SPP/BLE/Mock）、device 状态机、
                       errors 错误码表、logging、pdef（含业务类型叠加）、store（双槽配置）、
                       gate（门禁规则）、validate（校验层）、bt-debugd（HTTP/WS/CLI/自检）
-config.sample/        配置目录结构样例（R7；gate/ 规则、pdef 33 项 car 表（含 8 路舵机槽；HC-05 与 BT24 各一套）、reason/ 原因码表、telemetry/ 通道表均已 seal）
+config.sample/        配置目录结构样例（R7；gate/ 规则、pdef 33 项 car 表（含 8 路舵机槽；HC-05 与 BT24 各一套）、reason/ 原因码表、telemetry/ 通道表、v1.3 起 profiles/ 机型 Profile，均已 seal）
 fixtures/             样本帧 .bin（合法/CRC 错/超长/非法 COBS/粘包/分包/垃圾前导 + 金样帧）
-docs/appendix-a-draft.md  协议附录 A **v1.2**（T3/T4/T6 + LIST/STATE/PING/HEARTBEAT/通道遥测 + 14 组金样帧 + 与 v1.1 差异）
+docs/appendix-a-draft.md  协议附录 A **v1.3**（caps 位图、0x31..0x34 动作、遥测通道 0x10/0x11/0x12、reason 0x08/0x10/0x11/0x12 + 金样帧）
+docs/ws_v13_contract.md   v1.3 WS JSON 契约（Wave 1 冻结：信封、既有/新增请求与事件、十条铁律）
+docs/ADD_NEW_DEVICE.md    新增机型接入指南：Profile + reason + telemetry 步骤与 `bt-debugd seal`
+docs/v13_golden_frames.json v1.3 金样帧（由固件导出器产出，严禁手写）
 docs/gate-rules.md    门禁规则文件规范（T7）
 docs/firmware-notes.md    固件/装配说明（T2 串口与 HC-05 AT 设置、T5 表、金样帧）
 docs/zs-040-device-side.md ZS-040（下位机/发送方）配置：AT 序列与判型、接线、发送调度、应答/去重、联调排障
@@ -217,7 +237,15 @@ scripts/check.sh      构建机自检（build/test/pnpm build；firmware 缺失�
 > - 前端只在 `frontend/src`、`package.json`、`vite.config.ts` 比 `frontend/dist` 新时才重建，强制重建加 `-Force`。
 > - 后端跑在独立的隐藏控制台里，关闭启动器窗口不会中断采集；停止请用 `app.cmd stop`。
 
-### 舵机调试（舵机页）
+### 舵机调试（舵机页 · v1.3 双模）
+
+同一个舵机页按能力自动切换，**不新建第二个舵机页**：
+
+- **v1.3 模式（`servo.ctrl` 0x33）**：协商到 `CAP_SERVO_CTRL` 且为 v1.3 时启用。滑杆按 30–50 ms
+  Latest-Wins 节流（只发最新值）、带过渡时间输入与预设按钮；返回值里的 `clampedDeg`（固件安全钳位）
+  会回写滑块。非幂等命令超时只报「未确认，可能已执行」，不自动重发。舵机槽来自 `profile.servos`
+  （`requestDeg` 为允许范围，`softLimitDeg` 为固件钳位）。
+- **v1.2 回退（`servo.set`）**：未协商到能力位或 HELLO 尾部畸形时自动回退，行为与下文一致。
 
 - 路数 1–8，可随时增减；每路对应 pdef 里的一个 RAM 参数 `SERVO1_ANGLE` … `SERVO8_ANGLE`
   （0–270°、步进 1°、默认 90°）。路数存在 Cookie 里，换端口不丢。
