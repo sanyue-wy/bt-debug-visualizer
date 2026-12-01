@@ -65,6 +65,22 @@
 | 0x33 | CMD_SERVO_CTRL | `servo_id(u8) \| angle_deg(f32) \| duration_ms(u16)` | `result(1B) \| servo_id(u8) \| clamped_deg(f32)` | **非幂等 `Action`**（`max_attempts=1`）。`servo_id=0` 铲斗舵机，安全限位钳位后回传 `clamped_deg`；`duration_ms==0` 立即到位，否则平滑插值。 |
 | 0x34 | CMD_CHASSIS_MOVE | `mode(u8) \| value(f32) \| speed(f32) \| timeout_ms(u16)` | `result(1B) \| mode(u8)` | **非幂等 `Action`**（`max_attempts=1`）。`mode`: `0=停（解除 wdg_armed）`、`1=前后 mm`、`2=原地转向 deg`、`3=横移`（差速底盘回 `1`）。新指令打断旧动作；`FB_GUARD_EN==1` 且 `300 ms` 无编码器帧增长则急停推 `CMD_STATE(FAULT, 0x10)`。 |
 
+> **⚠️ 上位机对表备注（`car` 会话提供，非协议原文；上表为逐字同步，未改动）** —— 以下三处
+> **固件 `Example_Car` 的实际行为与本节原文不一致**，上位机一律**以固件实际行为为准**（否则会把
+> 固件不会接受的命令发上线缆），偏差属**固件侧**、待裁定（补固件 or 修订协议）：
+>
+> | # | 本节原文声明 | 固件实际（`port_example_car.c` 等） | 上位机取舍 |
+> | :--- | :--- | :--- | :--- |
+> | 1 | `0x32` 升降支持 `0/1/2/3` | 只实现 `0`(停) 与 `2`(位置 mm)；`1/3` → `2 Unsupported` | Profile 升降声明收敛为 **`[0,2]`**（`config.sample/profiles/example_car_warman39.json`） |
+> | 2 | 升降"未回零仅许向下" | **无此门**：`Lift_SetHeight` 不查回零状态 | 上位机不依赖它；由操作员确认已真正回零（契约 `motor.ctrl` 行） |
+> | 3 | 升降受堵转 `0x11` 与软限位 `0x12` 保护 | **运行期从不产生**：唯一上报路径 `DebugVision_SetFault()` 全仓无调用者，实际只会推 `0x10`（300 ms 无编码器反馈，见 `0x34` 行） | 上位机保留 `0x11/0x12` 的 reason 渲染（按本节要求登记），但真机上不可验证 |
+>
+> 另：本文件 `timeout_ms` 语义说明（"`0` 表示一直执行直到停止指令/1500 ms 看门狗"）与固件
+> `CMotion_EstimateTimeout`（`(|target|/|speed|)*2 + 2 s`，上限 60 s，速度 ≤ 0 兜底 15 s）不符 ——
+> 上位机按固件实际行为处理（见 `docs/ws_v13_contract.md` 的 `motor.ctrl` 行）。
+>
+> 详情与验证状态见 `docs/VISUALIZER_PLATFORM_REPORT.md` §5.5 / §5.7 / §6.4。
+
 ## 4. 新增遥测通道表（均通过 `CMD_TELEMETRY = 0x41` 发送）
 
 * **频率换算规则**：上报基准频率 `rate` 统一由既有 **`CMD_REPORT_RATE (0x20)`** 控制（不再另设 `REPORT_HZ` 参数）。三通道频率为：`0x10 = max(1, rate / 2)`、`0x11 = rate`、`0x12 = 10 Hz` 固定。

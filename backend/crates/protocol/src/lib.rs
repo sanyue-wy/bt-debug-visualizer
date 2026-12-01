@@ -1039,6 +1039,12 @@ pub const MOTOR_ID_LIFT: u8 = 4;
 /// are answered `2 (Unsupported)`, so a lift identification bump in speed mode cannot run (see
 /// `session::autotune::identification_mode`). What a motor accepts is declared per motor in the
 /// profile's `modes`; this is the `Example_Car` truth the sample profile encodes.
+///
+/// **This is the firmware's behaviour, not what the frozen protocol says**: the appendix declares
+/// the lift accepts `0/1/2/3` (plus a "homed-only-downward" gate and `0x11`/`0x12` runtime
+/// protections the firmware does not implement). The host follows the firmware — sending a mode
+/// the device answers `Unsupported` is the bug — and the deviation is recorded for adjudication
+/// in `docs/appendix-a-draft.md` {"上位机对表备注"}.
 /// For the **`0x34`** chassis command the mode bytes mean something else entirely (`2` is turn in
 /// place, in deg) — do not carry this table across commands.
 pub const MOTOR_MODE_STOP: u8 = 0;
