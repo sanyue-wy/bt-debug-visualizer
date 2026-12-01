@@ -1270,19 +1270,13 @@ impl Session {
             .map_err(motion_refused)
     }
 
-    /// `0x34` speed clamp: the profile's `chassis.speed_mmps`, or the conservative ±200 mm/s for
-    /// an unknown model — never the raw value (contract §4 rule 5).
-    fn clamp_chassis_speed(&self, speed: f32) -> f32 {
-        let range = if self.profile.is_generic() {
-            pdef::LimitRange::new(-pdef::UNKNOWN_MODEL_MAX_SPEED_MMPS, pdef::UNKNOWN_MODEL_MAX_SPEED_MMPS)
-        } else {
-            self.profile.chassis.speed_mmps
-        };
-        if range.is_sane() && range.max > 0.0 {
-            range.clamp(speed)
-        } else {
-            speed
-        }
+    /// `0x34` speed clamp: by `mode`, since the wire reuses one `speed` field for **mm/s**
+    /// (translation) and **deg/s** (rotation) — a mode whose envelope the profile does not
+    /// declare is refused rather than clamped with the wrong unit (contract §4 rule 5).
+    fn clamp_chassis_speed(&self, mode: u8, speed: f32) -> Result<f32, OpsError> {
+        gate::motion::effective_chassis_speed_limit(&self.profile, mode, self.motion_gate_envelope())
+            .map(|range| range.clamp(speed))
+            .map_err(motion_refused)
     }
 
     /// A successful motion action arms the 400 ms PING cadence; a stop/estop returns to 2000 ms.
@@ -1415,7 +1409,7 @@ impl Session {
     {
         self.action_caps_gate(CMD_CHASSIS_MOVE)?;
         let value = self.clamp_chassis_value(mode, value)?;
-        let speed = self.clamp_chassis_speed(speed);
+        let speed = self.clamp_chassis_speed(mode, speed)?;
         let payload = encode_chassis_move(ChassisMove { mode, value, speed, timeout_ms });
         let (report, latency) = self.timed_action(CMD_CHASSIS_MOVE, payload, Some(TELEM_CH_DIAG), send).await;
         let mut outcome = match report.result {

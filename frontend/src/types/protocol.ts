@@ -299,8 +299,15 @@ export interface ChassisProfile {
   maxDistanceMm: number
   maxTurnDeg: number
   maxStrafeMm: number
+  /** `0x34` `speed` for translation modes (`1` travel / `3` strafe), mm/s. */
   speedMmps: LimitRange
   maxSpeedMmps: number
+  /**
+   * `0x34` `speed` for the rotation mode (`2`), **deg/s** — a different quantity sharing the same
+   * wire field. `null` when the profile declares no rotation envelope, in which case a turning
+   * command must stay disabled rather than be sent with the translation envelope applied.
+   */
+  rotateSpeedDps: LimitRange | null
 }
 
 export interface ParamGroups {

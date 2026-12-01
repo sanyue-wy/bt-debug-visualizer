@@ -67,7 +67,11 @@
     "kind": "diff",                     // diff | mecanum（差速 mode=3 横移返回 1）
     "modes": [0, 1, 2],                 // 接受的动作；0=停 恒可用
     "max_distance_mm": 2000, "max_turn_deg": 360, "max_strafe_mm": 0,
-    "speed_mmps": { "min": -300, "max": 300 }, "max_speed_mmps": 500
+    "speed_mmps": { "min": 30, "max": 300 },        // mode 1/3 的 speed，mm/s（min 是固件最小启动速度）
+    "max_speed_mmps": 500,
+    "rotate_speed_dps": { "min": 5, "max": 90 }     // mode 2 的 speed，deg/s —— 0x34 的 speed
+                                                    // 一个字段两种量纲，故必须分模式声明；
+                                                    // 声明了 mode 2 却不给这行会加载即判非法
   },
 
   "params": {                           // UID 档案跨机下发用
@@ -116,7 +120,8 @@
 | 6 | 0x0040 | `CAP_LIFT_AXIS` | 描述性：升降轴 |
 
 > **能力位只来自 HELLO 协商结果**，Profile 里的 `caps` 仅用于期望值校验；真正是否放行动作由 HELLO 的
-> 能力位决定（`caps = 0` 一律拒绝并回 `2008`）。Profile 与 `gate/model/<模块>.json` 的限幅取**更严**的交集。
+> 能力位决定（`caps = 0` 一律拒绝并回 `2004 REJECT_UNSUPPORTED_PARAM`）。Profile 与
+> `gate/model/<模块>.json` 的限幅取**更严**的交集。
 
 ## 2. 新增机型的完整步骤
 

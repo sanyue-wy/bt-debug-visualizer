@@ -151,9 +151,10 @@ WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_met
 1. **升降 `motor 4` 只接受 `mode ∈ {0(停), 2(位置)}`**，`1/3` 一律回 `2 (Unsupported)`；而样例
    `config.sample/profiles/example_car_warman39.json` 原先声明 `[0,1,2,3]` —— 声明了固件不会
    接受的模式。已改为 `[0,2]` 并同步 `pdef` 的规范样例（同一 payload 的另一份拷贝），重新封存
-   （连同本条末的底盘速度修正后为 `payload_len=4182 / crc32=0xf42bf72f`），`ActiveProfile::load`
-   正常加载（`gate` 的 22 项测试直接加载该文件，已复跑）。连带效果正确：`gate::motion` 与
-   能力驱动的工作台据此只放行 停/位置。
+   ——连同本节的底盘速度/最小速度修正与 §5.6 的转向包络，**最终**为
+   `payload_len=4224 / crc32=0x9c2c30ff`，`ActiveProfile::load` 正常加载（`gate` 与 `pdef` 的
+   测试直接加载/校验该文件，已复跑）。连带效果正确：`gate::motion` 与能力驱动的工作台据此
+   只放行 停/位置。
 2. **升降整定的识别模式 fail-closed 前置拒绝**。`MotionTuner` 的辨识阶跃恒定用 `0x32 mode = 1`
    （速度），升降不接受该模式 ⇒ 真机上第一帧即被拒，run 会在**已经下过指令之后**中止。现改为在
    `MotionTuner::new` 就拒绝（`2007`，理由点名 `mode = 1`），且识别模式收敛为单一来源
@@ -194,8 +195,42 @@ WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_met
 方向对、数值不对；**改成 0 反而更糟** —— 固件仍会把 <30 抬到 30 并回 `result=0`，于是
 "UI 显示 0、真机跑 30"，正是要消掉的错配。已设 **30** 对齐常量。
 
-**尚未对齐的一处（记为残余项，见 §7 #8）**：`0x34` 的 `speed` 字段**量纲随 `mode` 变**，而
-Profile 只有一组 `speed_mmps` 套到全部模式。
+**同一字段的另一处量纲问题**（`0x34` 的 `speed` 随 `mode` 变）见下一节 §5.6。
+
+### 5.6 `0x34` 一个字段两种量纲：按模式拆分包络（已修）
+
+`car` 指出：`port_on_chassis_move` 把 `speed` 原样传给固件，而两个运动族拿它当不同的量 ——
+
+| mode | 固件入口 | `speed` 量纲 | 固件下限 / 上限 |
+| :--- | :--- | :--- | :--- |
+| 1 前后 | `ChassisMotion_MoveStraight` | **mm/s** | 30 (`CMOTION_MIN_V`) / 400 (`CHASSIS_V_MAX_MMS`) |
+| 2 原地转 | `ChassisMotion_Turn` | **deg/s** | 5 (`CMOTION_MIN_W`) / 90 (`CHASSIS_W_MAX_DPS`) |
+
+修法（profile 驱动，不硬编码机型）：
+
+1. **`ChassisProfile` 新增 `rotate_speed_dps`**（deg/s，`Option`）：一个 `Option` 表达"该机型
+   是否声明了转向速度包络"。声明了 mode 2 却不给这一行 → **加载即判非法**（回退 `generic_v1_2`
+   并告警），而不是把 mm/s 的包络套到 deg/s 字段上。
+2. **限幅仍只有一处实现**：新增 `gate::motion::effective_chassis_speed_limit(profile, mode, gate)`
+   ——按 mode 选族别（1/3 → `speed_mmps`，2 → `rotate_speed_dps`），再与门禁取交集；未声明的
+   模式/区间一律**拒绝**（新变体 `MotionDenied::SpeedNotDeclared` → `2002`，`Display` 里点明
+   两种量纲）。`session::clamp_chassis_speed` 随之从"无 mode 参数、缺声明时原值放行"
+   （fail-open）改为经该函数**统一收紧**。
+3. **未知机型**取对称保守上限 `UNKNOWN_MODEL_MAX_TURN_DPS = 45.0` deg/s（对称 ⇒ 绝不会把
+   未知机型的转向"加速"上去），与既有的 ±200 mm/s 同源。
+4. **前端**`WorkbenchView` 的整车面板拆成「直行距离/直行速度」与「转向角度/转向速度」两组
+   （`value` 也一样随 mode 变），单位分别标注 mm(mm/s) 与 deg(deg/s)；某模式未声明包络时
+   该按钮**置灰**（UI 与门禁同向 fail-closed）。
+5. `docs/ws_v13_contract.md` 的 `chassis.move` 行写明该口径；`docs/ADD_NEW_DEVICE.md` 的
+   chassis 样例补上 `rotate_speed_dps`（并修正该文里两处旧错：`speed_mmps.min` 负值不合
+   `validate`、能力位拒绝码应为 `2004` 而非 `2008`）。
+
+测试：`gate::chassis_speed_envelope_follows_the_mode_not_one_shared_range`、
+`chassis_speed_intersects_the_gate_and_refuses_an_empty_overlap`、
+`undeclared_rotation_speed_is_refused_not_guessed`、
+`unknown_chassis_rotation_speed_is_symmetric_and_conservative`；
+`session::v13_actions::chassis_speed_is_bounded_per_mode_by_its_own_unit_envelope`
+（在**线缆字节**上断言 mode 2 的 400 被钳到 90、mode 1 的 400 原样保留）。
 
 ---
 
@@ -268,16 +303,11 @@ transport 14 + `sim_firmware` 9、bt-debugd（含 golden/AC）若干。
    其它 → **`4 (State)`**，即越软限位是 `1` 而非 `1 Range`。
 7. **单轮 ±400 是上位机主动收紧的包络**（§5.5 末条）：固件 `0x32` 只受板级 ±1000 约束，±400 为
    有意的安全侧设计，不是机型能力上限；底盘侧已按固件常量收到 400。
-8. **`0x34` 的 `speed` 量纲随 `mode` 变，Profile 尚未区分**（`car` 发现）：`port_on_chassis_move`
-   把 `speed` 原样传给固件 —— `mode 1`（直行）走 `ChassisMotion_MoveStraight`，单位 **mm/s**
-   （下限 30 / 上限 400）；`mode 2`（原地转）走 `ChassisMotion_Turn`，第二个参数是 **角速度
-   deg/s**（下限 5 / 上限 90，`CHASSIS_W_MAX_DPS`，`app_config.h:250`）。而 Profile 只有一组
-   `speed_mmps` 被两种模式共用 ⇒ mode 2 发 400 会被固件静默钳到 90，UI 的 "mm/s" 标签也会误导。
-   修法是给 Profile 加一组按模式的角速度区间（`{min: 5.0, max: 90.0}` deg/s）并在 UI 按 mode
-   切换单位 —— 属 schema + 前端改动，**本次未做**，待确认后实施。
-   **协议侧**：`docs/protocol-v1.3.md` 的 `0x34` 行只写了字段序与 mode 语义，**未规定 `speed`
-   的单位**，故固件的"随 mode 变"不违反协议 —— 这条适合列为**将来的协议修订项**
-   （协议是冻结文档，本次未改）。
+8. **`0x34` 的 `speed` 量纲随 `mode` 变 —— 已修**（`car` 发现，见 §5.6）。原先 Profile 只有一组
+   `speed_mmps` 被所有模式共用，mode 2（deg/s）会被套上 mm/s 的包络。
+   **协议侧仍留一项修订建议**：`docs/protocol-v1.3.md` 的 `0x34` 行只写了字段序与 mode 语义，
+   **未规定 `speed`（与 `value`）的单位**，故固件的"随 mode 变"不违反协议 —— 这属**将来的
+   协议修订项**（协议是冻结文档，本次未改，只在 `docs/ws_v13_contract.md` 里写明上位机口径）。
 
 ---
 

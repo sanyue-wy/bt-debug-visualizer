@@ -48,7 +48,7 @@
 | `estop` | `{}` | `ActionView`（`cmd = 49`） | **幂等安全指令**：插队发送、清空排队中的运动帧、`100 ms` 未应答重发，最多 5 次；即使全程无应答也返回 `ok: true`、`unconfirmed: true`（`session` 层对无应答返回 `ok = false` + `unconfirmed = true`，**由宿主/WS 层对 ESTOP 特判渲染**——UI 语义是「已发出」，不是「已确认」）。T2 |
 | `motor.ctrl` | `{motorId, mode, target, timeoutMs}` | `ActionView` | `0x32`；`timeoutMs = 0` 表示一直执行到停止指令/看门狗。非幂等。T2 |
 | `servo.ctrl` | `{servoId, angleDeg, durationMs}` | `ActionView`（含 `clampedDeg`） | `0x33`；前端必须采用 `clampedDeg`（固件安全钳位后的值），滑块用 30–50 ms Latest-Wins。非幂等。T2 |
-| `chassis.move` | `{mode, value, speed, timeoutMs}` | `ActionView` | `0x34`；`mode` 0 停 / 1 前后(mm) / 2 原地转(deg) / 3 横移（差速底盘回 `1`）。非幂等。T2 |
+| `chassis.move` | `{mode, value, speed, timeoutMs}` | `ActionView` | `0x34`；`mode` 0 停 / 1 前后(mm) / 2 原地转(deg) / 3 横移（差速底盘回 `1`）。**`value` 与 `speed` 的量纲随 mode 变**：mode 1/3 是 mm 与 mm/s，mode 2 是 deg 与 deg/s —— 两者分别由 `chassis.speed_mmps` 与 `chassis.rotate_speed_dps` 限幅，未声明该模式的区间即拒绝（`2002`），绝不把 mm/s 的包络套到 deg/s 字段上。非幂等。T2 |
 | `telemetry.subscribe` | `{channels: number[], reportHz?: number}` | `{channels, reportHz, epoch}` | 订阅 `0x41` 通道；`reportHz` 走既有 `CMD_REPORT_RATE (0x20)`，不新增参数。T2 |
 | `profile.get` | `{}` | `ProfileView` | 当前生效 Profile（未匹配到文件时为 `generic_v1_2`）。T1 产出数据，Wave 3 路由 |
 | `autotune.start` | `{actuator, motorId, confirm: {wheelsOffGround?, homed?, startMidTravel?}}` | `{runId}` | 执行器安全前置条件不满足时**拒绝**（`2007`）。T3 |

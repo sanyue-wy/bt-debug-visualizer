@@ -148,19 +148,44 @@ const distUnit = computed(() => {
 })
 const distToWire = (v: number) => (distUnit.value === 'cm' ? v * 10 : v)
 
-const chassis = reactive({ value: 200, speed: 100, timeoutMs: 1000 })
+/**
+ * `0x34` reuses **one** `value` field and **one** `speed` field across modes, but the quantity
+ * differs: `mode 1/3` carries mm (distance) and mm/s, `mode 2` carries degrees (turn angle) and
+ * deg/s. Both are therefore entered separately — a single "distance/speed" box would send a
+ * distance as a turn angle, and the firmware answers `Accepted` either way.
+ */
+const chassis = reactive({ distance: 200, angle: 90, lineSpeed: 100, turnSpeed: 45, timeoutMs: 1000 })
 /** Chassis buttons are mutually exclusive and stay greyed until the previous action acked. */
 const chassisPending = ref(false)
 const chassisLock = computed(() => !chassisSupported.value || !dev.connected || chassisPending.value)
-const chassisModeEnabled = (mode: number) => (mode === 0 ? true : chassisModes.value.includes(mode))
 
 const maxSpeed = computed(() => chassisProfile.value?.maxSpeedMmps ?? 0)
+const maxTurnDeg = computed(() => chassisProfile.value?.maxTurnDeg ?? 0)
+/** The rotation envelope (`0x34` `speed` in deg/s); `null` = not declared by this profile. */
+const rotateSpeed = computed(() => chassisProfile.value?.rotateSpeedDps ?? null)
+
+/**
+ * A mode is sendable when the profile accepts it *and* declares the envelope its speed field
+ * needs; a turn with no declared deg/s range stays disabled (fail-closed, mirrors the gate).
+ */
+const chassisModeEnabled = (mode: number) => {
+  if (mode === 0) return true
+  if (!chassisModes.value.includes(mode)) return false
+  return mode === 2 ? rotateSpeed.value !== null : Boolean(chassisProfile.value?.speedMmps)
+}
+const chassisValueFor = (mode: number) => (mode === 2 ? chassis.angle : distToWire(chassis.distance))
+const chassisSpeedFor = (mode: number) => (mode === 2 ? chassis.turnSpeed : chassis.lineSpeed)
 
 async function chassisMove(mode: number) {
   if (chassisLock.value || !chassisModeEnabled(mode)) return
   chassisPending.value = true
   try {
-    await dev.chassisMove({ mode, value: distToWire(chassis.value), speed: chassis.speed, timeoutMs: chassis.timeoutMs })
+    await dev.chassisMove({
+      mode,
+      value: chassisValueFor(mode),
+      speed: chassisSpeedFor(mode),
+      timeoutMs: chassis.timeoutMs,
+    })
   } finally {
     chassisPending.value = false
   }
@@ -387,18 +412,24 @@ onMounted(() => {
         <p v-if="noGyro" class="notice">无陀螺仪（未协商到 CAP_IMU_GYRO）：航向为编码器推算，转向随时间累积误差。</p>
         <p v-if="!chassisSupported" class="notice">未协商到底盘能力位（CAP_CHASSIS_DIFF / CAP_CHASSIS_MECANUM），底盘按钮不可用。</p>
         <div class="chassis-form">
-          <label>距离 <input class="num" type="number" step="10" v-model.number="chassis.value" /> {{ distUnit }}</label>
-          <label>速度 <input class="num" type="number" step="10" v-model.number="chassis.speed" /> mm/s<template v-if="maxSpeed">（≤ {{ maxSpeed }}）</template></label>
+          <label>直行距离 <input class="num" type="number" step="10" v-model.number="chassis.distance" /> {{ distUnit }}</label>
+          <label>直行速度 <input class="num" type="number" step="10" v-model.number="chassis.lineSpeed" /> mm/s<template v-if="maxSpeed">（≤ {{ maxSpeed }}）</template></label>
+          <label>转向角度 <input class="num" type="number" step="15" v-model.number="chassis.angle" /> deg<template v-if="maxTurnDeg">（≤ {{ maxTurnDeg }}）</template></label>
+          <label>转向速度 <input class="num" type="number" step="5" v-model.number="chassis.turnSpeed" /> deg/s<template v-if="rotateSpeed">（≤ {{ rotateSpeed.max }}）</template></label>
           <label>超时 <input class="num" type="number" step="100" v-model.number="chassis.timeoutMs" /> ms</label>
         </div>
         <div class="chassis-btns">
           <button class="btn danger" :disabled="chassisLock" @click="onChassis(0, $event)">停止</button>
-          <button class="btn" :disabled="chassisLock || !chassisModeEnabled(1)" @click="onChassis(1, $event)">前后 {{ chassis.value }}{{ distUnit }}</button>
-          <button class="btn" :disabled="chassisLock || !chassisModeEnabled(2)" @click="onChassis(2, $event)">原地转</button>
+          <button class="btn" :disabled="chassisLock || !chassisModeEnabled(1)" @click="onChassis(1, $event)">前后 {{ chassis.distance }}{{ distUnit }}</button>
+          <button class="btn" :disabled="chassisLock || !chassisModeEnabled(2)" @click="onChassis(2, $event)">原地转 {{ chassis.angle }}°</button>
           <button class="btn" :disabled="chassisLock || !chassisModeEnabled(3)" @click="onChassis(3, $event)">横移</button>
           <span v-if="chassisPending" class="mini">发送中，等待应答…</span>
         </div>
-        <p class="mini">线上统一 mm；显示单位 {{ distUnit }} 由 Profile 的 displayUnit 决定，下发前自动换算回 mm。</p>
+        <p class="mini">
+          线上 `0x34` 的 value/speed 量纲随 mode 变：mode 1（前后）/ 3（横移）是 {{ distUnit }}/mm/s，
+          <strong>mode 2（原地转）是 deg / deg/s</strong>，故两者分开填写；显示单位 {{ distUnit }} 由 Profile 的
+          displayUnit 决定，下发前自动换算回 mm。转向速度未在 Profile 声明时该按钮保持置灰。
+        </p>
       </div>
     </section>
 

@@ -45,6 +45,10 @@ pub const DEFAULT_TELEM_MOTION_THRESHOLD: f32 = 1.0;
 /// file of its own (appendix A v1.3 §3): open loop at most ±20 %, speed at most 200 mm/s.
 pub const UNKNOWN_MODEL_MAX_OPEN_LOOP_PCT: f32 = 20.0;
 pub const UNKNOWN_MODEL_MAX_SPEED_MMPS: f32 = 200.0;
+/// Same idea for the `0x34` **rotation** speed, which shares the wire `speed` field with the
+/// translation speed but is a different quantity (deg/s). Symmetric, so an unknown machine is
+/// never *accelerated* by the conservative fallback.
+pub const UNKNOWN_MODEL_MAX_TURN_DPS: f32 = 45.0;
 
 /// A closed interval; `min == max` pins a value.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -162,10 +166,21 @@ pub struct ChassisProfile {
     pub max_turn_deg: f32,
     /// `mode = 3`, strafe, mm (mecanum only).
     pub max_strafe_mm: f32,
-    /// `speed` field of `0x34`, mm/s.
+    /// `speed` field of `0x34` for **translation** modes (`1` travel / `3` strafe), mm/s.
     pub speed_mmps: LimitRange,
     /// Hard ceiling mirrored from `CHASSIS_V_MAX`.
     pub max_speed_mmps: f32,
+    /// `speed` field of `0x34` for the **rotation** mode (`2`), in **deg/s**.
+    ///
+    /// One wire field carries two physical quantities, so the envelope has to be declared per
+    /// motion family: on `Example_Car` `mode = 1` takes mm/s (floor 30 / ceiling 400) while
+    /// `mode = 2` takes deg/s (floor 5 / ceiling 90). `None` means the profile does not declare
+    /// the rotation envelope — a non-zero rotation speed is then refused rather than sent with
+    /// the translation envelope applied (which is exactly the silent mismatch this field exists
+    /// to remove). Ignored for the generic fallback, which uses
+    /// [`UNKNOWN_MODEL_MAX_TURN_DPS`].
+    #[serde(default)]
+    pub rotate_speed_dps: Option<LimitRange>,
 }
 
 /// Parameter groupings used when pushing a template from one car to another: `shared` rows are
@@ -483,6 +498,7 @@ impl ActiveProfile {
                 max_strafe_mm: 0.0,
                 speed_mmps: LimitRange::new(0.0, 0.0),
                 max_speed_mmps: 0.0,
+                rotate_speed_dps: None,
             },
             params: ParamGroups::default(),
             autotune: AutotuneProfile::disabled(),
@@ -636,6 +652,21 @@ impl ActiveProfile {
         if c.max_speed_mmps > 0.0 && c.speed_mmps.min > c.max_speed_mmps {
             bad("chassis.speed_mmps", "速度下限高于 CHASSIS_V_MAX 上限".into());
         }
+        // The rotation envelope is a different quantity (deg/s); it is only bounded by itself.
+        if let Some(r) = c.rotate_speed_dps {
+            if !r.is_sane() || r.min < 0.0 {
+                bad("chassis.rotate_speed_dps", format!("角速度区间非法: {r:?}"));
+            }
+        }
+        // A profile that accepts the turn mode but declares no rotation envelope would send the
+        // translation envelope to a deg/s field — refuse the profile outright rather than let a
+        // wrong unit reach the wire (see `gate::motion::effective_chassis_speed_limit`).
+        if c.modes.contains(&2) && !self.is_generic() && c.rotate_speed_dps.is_none() {
+            bad(
+                "chassis.rotate_speed_dps",
+                "底盘接受 mode=2（原地转向）但未声明角速度区间；0x34 的 speed 在 mode 2 下是 deg/s".into(),
+            );
+        }
 
         let overlap: Vec<&String> = self
             .params
@@ -775,7 +806,7 @@ mod tests {
       "servos": [
         { "id": 0, "name": "铲斗", "unit": "deg", "request_deg": { "min": 0.0, "max": 270.0 }, "soft_limit_deg": { "min": 60.0, "max": 210.0 }, "home_deg": 135.0, "max_duration_ms": 5000 }
       ],
-      "chassis": { "kind": "diff", "modes": [0, 1, 2], "max_distance_mm": 2000.0, "max_turn_deg": 360.0, "max_strafe_mm": 0.0, "speed_mmps": { "min": 30.0, "max": 400.0 }, "max_speed_mmps": 400.0 },
+      "chassis": { "kind": "diff", "modes": [0, 1, 2], "max_distance_mm": 2000.0, "max_turn_deg": 360.0, "max_strafe_mm": 0.0, "speed_mmps": { "min": 30.0, "max": 400.0 }, "max_speed_mmps": 400.0, "rotate_speed_dps": { "min": 5.0, "max": 90.0 } },
       "params": {
         "shared": ["LIFT_POS_KP", "LIFT_POS_KI", "LIFT_POS_KD", "LIFT_SPD_KP", "LIFT_SPD_KI", "LIFT_SPD_KD", "HEADING_KP", "CHASSIS_V_MAX", "CHASSIS_ACC", "WHEEL_DIA_MM", "ENC_CPR", "FB_GUARD_EN"],
         "per_unit_calib": ["INV_MASK", "WHEEL_MAP_ID", "BUCKET_ZERO"]

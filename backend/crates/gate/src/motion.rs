@@ -23,7 +23,9 @@
 //! * `CMD_ESTOP (0x31)` is not a `0x32..0x34` action, so it never reaches this module.
 
 use errors::{DOWNSTREAM_OUT_OF_RANGE, GATE_RULE_VIOLATION};
-use pdef::{ActiveProfile, ChassisKind, LimitRange, MotorLimits, UNKNOWN_MODEL_MAX_SPEED_MMPS};
+use pdef::{
+    ActiveProfile, ChassisKind, LimitRange, MotorLimits, UNKNOWN_MODEL_MAX_SPEED_MMPS, UNKNOWN_MODEL_MAX_TURN_DPS,
+};
 
 /// `mode = 0` on `0x32`/`0x34`: stop. Never refused; the allowed magnitude is pinned to 0.
 pub const MODE_STOP: u8 = 0;
@@ -53,13 +55,20 @@ pub enum MotionDenied {
     ModeNotAccepted { target: MotionTarget, mode: u8 },
     /// Profile and gate have no overlap: the action cannot run inside both at once.
     NoIntersection { target: MotionTarget, mode: u8 },
+    /// This `mode` moves, but the profile declares no **speed envelope** for it — the quantity
+    /// the wire `speed` field carries is undefined for this mode on this machine (`0x34` reuses
+    /// one field for mm/s and deg/s). Sending the translation envelope to a rotation mode is a
+    /// silent unit mismatch, so the action is refused instead.
+    SpeedNotDeclared { target: MotionTarget, mode: u8 },
 }
 
 impl MotionDenied {
     pub fn code(&self) -> u16 {
         match self {
             // The host refuses to send a value/mode the device will not accept (2002).
-            MotionDenied::UnknownTarget { .. } | MotionDenied::ModeNotAccepted { .. } => DOWNSTREAM_OUT_OF_RANGE,
+            MotionDenied::UnknownTarget { .. }
+            | MotionDenied::ModeNotAccepted { .. }
+            | MotionDenied::SpeedNotDeclared { .. } => DOWNSTREAM_OUT_OF_RANGE,
             // "违背门禁规则，操作被拒绝" (contract §4 铁律 5: 无交集即拒绝) — 3002.
             MotionDenied::NoIntersection { .. } => GATE_RULE_VIOLATION,
         }
@@ -70,7 +79,8 @@ impl MotionDenied {
         match self {
             MotionDenied::UnknownTarget { target }
             | MotionDenied::ModeNotAccepted { target, .. }
-            | MotionDenied::NoIntersection { target, .. } => *target,
+            | MotionDenied::NoIntersection { target, .. }
+            | MotionDenied::SpeedNotDeclared { target, .. } => *target,
         }
     }
 }
@@ -88,6 +98,13 @@ impl std::fmt::Display for MotionDenied {
             }
             MotionDenied::NoIntersection { target, mode } => {
                 write!(f, "Profile 与门禁在 {target:?} 模式 {mode} 上无交集，拒绝下发")
+            }
+            MotionDenied::SpeedNotDeclared { target, mode } => {
+                write!(
+                    f,
+                    "该机型未声明 {target:?} 模式 {mode} 的速度区间（0x34 的 speed 在 mode 2 下是 deg/s，\
+                     在 mode 1/3 下是 mm/s），拒绝下发"
+                )
             }
         }
     }
@@ -198,6 +215,53 @@ pub fn effective_chassis_limit(
             _ => return Err(refuse_mode()),
         }
     };
+    intersect_or_refuse(base, gate, target, mode)
+}
+
+/// Allowed magnitude for the `0x34` **`speed`** field of a given `mode`, intersected with `gate`.
+///
+/// One wire field carries two physical quantities, so the envelope must be picked **by mode**:
+/// translation modes (`1` travel / `3` strafe) take **mm/s**, the rotation mode (`2`) takes
+/// **deg/s**. Applying the translation range to `mode = 2` is exactly how a request of `400`
+/// (meaning mm/s) becomes `90` deg/s on the device with `result = 0` and no complaint.
+///
+/// * `mode = 0` → stop, the target is pinned to 0 so the speed is irrelevant;
+/// * a matched model uses `chassis.speed_mmps` / `chassis.rotate_speed_dps` — and a mode that
+///   moves but has no declared envelope is **refused** ([`MotionDenied::SpeedNotDeclared`]);
+/// * an unknown model takes the symmetric conservative ceilings
+///   ([`UNKNOWN_MODEL_MAX_SPEED_MMPS`] / [`UNKNOWN_MODEL_MAX_TURN_DPS`]) and is still intersected
+///   with `gate`.
+pub fn effective_chassis_speed_limit(
+    profile: &ActiveProfile,
+    mode: u8,
+    gate: LimitRange,
+) -> Result<LimitRange, MotionDenied> {
+    let target = MotionTarget::Chassis;
+    if mode == MODE_STOP {
+        return Ok(STOP_RANGE);
+    }
+    let base = if profile.is_generic() {
+        match mode {
+            1 | 3 => LimitRange::new(-UNKNOWN_MODEL_MAX_SPEED_MMPS, UNKNOWN_MODEL_MAX_SPEED_MMPS),
+            2 => LimitRange::new(-UNKNOWN_MODEL_MAX_TURN_DPS, UNKNOWN_MODEL_MAX_TURN_DPS),
+            _ => return Err(MotionDenied::ModeNotAccepted { target, mode }),
+        }
+    } else {
+        let chassis = &profile.chassis;
+        if !chassis.modes.contains(&mode) {
+            return Err(MotionDenied::ModeNotAccepted { target, mode });
+        }
+        match mode {
+            1 | 3 => chassis.speed_mmps,
+            2 => chassis.rotate_speed_dps.ok_or(MotionDenied::SpeedNotDeclared { target, mode })?,
+            _ => return Err(MotionDenied::ModeNotAccepted { target, mode }),
+        }
+    };
+    // A zero-width / non-positive envelope means "not declared": clamp-to-zero would look like a
+    // working command that never moves, and passing it through unchanged is fail-open.
+    if !base.is_sane() || base.max <= 0.0 {
+        return Err(MotionDenied::SpeedNotDeclared { target, mode });
+    }
     intersect_or_refuse(base, gate, target, mode)
 }
 
@@ -339,6 +403,69 @@ mod tests {
             effective_chassis_limit(&generic, 3, GATE_OPEN),
             Err(MotionDenied::ModeNotAccepted { .. })
         ));
+    }
+
+    // ---- chassis speed: one field, two quantities --------------------------------------
+
+    /// `0x34` reuses `speed` for mm/s (translation) and deg/s (rotation). The envelope must
+    /// follow the mode, or a request of 400 mm/s silently becomes 90 deg/s on the device.
+    #[test]
+    fn chassis_speed_envelope_follows_the_mode_not_one_shared_range() {
+        let p = example();
+        assert_eq!(
+            effective_chassis_speed_limit(&p, 1, GATE_OPEN).unwrap(),
+            LimitRange::new(30.0, 400.0),
+            "mode 1 (travel) takes the mm/s envelope, firmware floor included"
+        );
+        assert_eq!(
+            effective_chassis_speed_limit(&p, 2, GATE_OPEN).unwrap(),
+            LimitRange::new(5.0, 90.0),
+            "mode 2 (turn in place) takes the deg/s envelope"
+        );
+        // The failure this replaced: 400 is a legal *translation* speed, so it used to pass
+        // unchanged and the device clamped it to 90 with `result = 0`.
+        assert_eq!(effective_chassis_speed_limit(&p, 2, GATE_OPEN).unwrap().clamp(400.0), 90.0);
+        // Stop carries no speed.
+        assert_eq!(effective_chassis_speed_limit(&p, 0, GATE_OPEN).unwrap(), STOP_RANGE);
+        // The mode still has to be accepted at all.
+        assert!(matches!(
+            effective_chassis_speed_limit(&p, 3, GATE_OPEN),
+            Err(MotionDenied::ModeNotAccepted { .. })
+        ));
+    }
+
+    #[test]
+    fn chassis_speed_intersects_the_gate_and_refuses_an_empty_overlap() {
+        let p = example();
+        assert_eq!(
+            effective_chassis_speed_limit(&p, 1, LimitRange::new(-100.0, 100.0)).unwrap(),
+            LimitRange::new(30.0, 100.0)
+        );
+        let denied = effective_chassis_speed_limit(&p, 1, LimitRange::new(-500.0, 20.0)).unwrap_err();
+        assert_eq!(denied.code(), GATE_RULE_VIOLATION);
+    }
+
+    /// A profile that accepts `mode = 2` but declares no rotation envelope is refused, rather
+    /// than sent the translation range into a deg/s field.
+    #[test]
+    fn undeclared_rotation_speed_is_refused_not_guessed() {
+        let mut p = example();
+        p.chassis.rotate_speed_dps = None;
+        let denied = effective_chassis_speed_limit(&p, 2, GATE_OPEN).unwrap_err();
+        assert_eq!(denied, MotionDenied::SpeedNotDeclared { target: MotionTarget::Chassis, mode: 2 });
+        assert_eq!(denied.code(), DOWNSTREAM_OUT_OF_RANGE);
+        // Translation is unaffected by the rotation field.
+        assert!(effective_chassis_speed_limit(&p, 1, GATE_OPEN).is_ok());
+    }
+
+    #[test]
+    fn unknown_chassis_rotation_speed_is_symmetric_and_conservative() {
+        let generic = ActiveProfile::generic_v1_2();
+        assert_eq!(
+            effective_chassis_speed_limit(&generic, 2, GATE_OPEN).unwrap(),
+            LimitRange::new(-UNKNOWN_MODEL_MAX_TURN_DPS, UNKNOWN_MODEL_MAX_TURN_DPS),
+            "symmetric, so an unknown machine is never *accelerated* by the fallback"
+        );
     }
 
     // ---- servo (0x33) ------------------------------------------------------------------

@@ -8,9 +8,10 @@
 use errors::UNSUPPORTED_PARAM;
 use framing::Deframer;
 use protocol::{
-    encode_motor_ctrl_response, encode_servo_ctrl_response, parse_motor_ctrl, parse_servo_ctrl,
-    Frame, HelloCaps, MotorCtrlAck, ResultCode, ServoCtrlAck, CAP_CHASSIS_DIFF, CAP_CHASSIS_MECANUM,
-    CAP_ESTOP, CAP_MOTOR_CTRL, CAP_SERVO_CTRL, CMD_ESTOP, CMD_MOTOR_CTRL, CMD_PING, CMD_SERVO_CTRL,
+    encode_chassis_move_response, encode_motor_ctrl_response, encode_servo_ctrl_response, parse_chassis_move,
+    parse_motor_ctrl, parse_servo_ctrl, ChassisMoveAck, Frame, HelloCaps, MotorCtrlAck, ResultCode,
+    ServoCtrlAck, CAP_CHASSIS_DIFF, CAP_CHASSIS_MECANUM, CAP_ESTOP, CAP_MOTOR_CTRL, CAP_SERVO_CTRL,
+    CMD_CHASSIS_MOVE, CMD_ESTOP, CMD_MOTOR_CTRL, CMD_PING, CMD_SERVO_CTRL,
 };
 use pdef::ModelTable;
 use session::ops::NO_RESULT_BYTE;
@@ -296,6 +297,37 @@ fn shipped_profile_lift_is_position_only_and_its_tune_is_refused_up_front() {
         "拒绝理由必须点明识别模式不可用：{}",
         err.message
     );
+}
+
+/// `0x34` shares one `speed` field between **mm/s** (translation) and **deg/s** (rotation), so
+/// each mode is bounded by its own declared envelope: a turn-in-place asking for 400 is clamped
+/// to the declared 90 deg/s before it reaches the wire. Sending it raw is what used to happen —
+/// the firmware answers `Accepted` and quietly clamps to 90, so the UI would report a speed the
+/// machine never used.
+#[tokio::test]
+async fn chassis_speed_is_bounded_per_mode_by_its_own_unit_envelope() {
+    let seen = Arc::new(Mutex::new(Vec::<(u8, f32, f32)>::new()));
+    let sink = seen.clone();
+    let mut h = Harness::with_caps(CAP_CHASSIS_DIFF, move |req| match req.cmd {
+        CMD_CHASSIS_MOVE => {
+            let m = parse_chassis_move(&req.payload).unwrap();
+            sink.lock().unwrap().push((m.mode, m.value, m.speed));
+            accept(
+                CMD_CHASSIS_MOVE,
+                req.seq,
+                encode_chassis_move_response(ChassisMoveAck { mode: m.mode }),
+            )
+        }
+        _ => Vec::new(),
+    });
+    let mut send = h.sender();
+
+    h.session.chassis_move(1, 100.0, 400.0, 0, &mut send).await.unwrap();
+    h.session.chassis_move(2, 90.0, 400.0, 0, &mut send).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0], (1, 100.0, 400.0), "mode 1 的 speed 是 mm/s，400 合法");
+    assert_eq!(seen[1], (2, 90.0, 90.0), "mode 2 的 speed 是 deg/s，请求 400 必须钳到 90");
 }
 
 #[tokio::test]
