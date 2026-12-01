@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useDevice } from '../stores/device'
-import type { WriteOutcome } from '../types/protocol'
+import { CAP_SERVO_CTRL } from '../types/protocol'
+import type { ActionView, WriteOutcome } from '../types/protocol'
 
 const dev = useDevice()
 
@@ -172,6 +173,111 @@ const summary = computed(() => {
   if (!last) return '尚未下发'
   return `最近一次 ${last.applied}/${last.servos.length} 路生效 · ${last.elapsedMs} ms`
 })
+
+/* ── v1.3 `servo.ctrl` path ───────────────────────────────────────────────────────────────
+ * Same page, second mode: gated on CAP_SERVO_CTRL + a negotiated v1.3 HELLO. When the
+ * capability is missing (or the tail is malformed) the page falls back to `servo.set`
+ * (`SERVOn_ANGLE`) above — never a second servo page (contract §4 rule 6). */
+const ctrlMode = computed(() => dev.v13Ready && dev.capsHas(CAP_SERVO_CTRL))
+
+interface CSlot {
+  servoId: number
+  label: string
+  min: number
+  max: number
+  step: number
+}
+
+/** Slots come from `profile.servos`; synthesised from the pdef only when the profile is silent. */
+const cslots = computed<CSlot[]>(() => {
+  const prof = dev.profile?.servos ?? []
+  if (prof.length) {
+    return prof.map((s) => ({ servoId: s.id, label: s.name || `舵机 ${s.id}`, min: s.requestDeg.min, max: s.requestDeg.max, step: 1 }))
+  }
+  const out: CSlot[] = []
+  for (let i = 1; i <= count.value; i++) {
+    out.push({ servoId: i - 1, label: `舵机 ${i}`, min: minOf(i), max: maxOf(i), step: stepOf(i) })
+  }
+  return out
+})
+
+const ctrlAngles = reactive<Record<number, number>>({})
+const ctrlResults = reactive<Record<number, ActionView | null>>({})
+/** Transition time for `servo.ctrl`; 0 lets the firmware choose its default. */
+const durationMs = ref(0)
+const busyServos = reactive<Record<number, boolean>>({})
+/** Latest-Wins throttle (30–50 ms): only the newest slider value is ever sent. */
+const THROTTLE_MS = 40
+const ctrlTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+function clampSlot(slot: CSlot, v: number): number {
+  if (!Number.isFinite(v)) return slot.min
+  return Math.min(slot.max, Math.max(slot.min, v))
+}
+
+function initCtrlAngles() {
+  for (const slot of cslots.value) {
+    if (ctrlAngles[slot.servoId] == null) ctrlAngles[slot.servoId] = clampSlot(slot, slot.min + (slot.max - slot.min) / 2)
+  }
+}
+
+watch(cslots, initCtrlAngles, { immediate: true })
+
+async function commitCtrl(slot: CSlot) {
+  busyServos[slot.servoId] = true
+  try {
+    const a = await dev.servoCtrl({ servoId: slot.servoId, angleDeg: ctrlAngles[slot.servoId], durationMs: durationMs.value })
+    ctrlResults[slot.servoId] = a
+    // The firmware-clamped angle wins: write it back to the slider.
+    if (a?.clampedDeg != null) ctrlAngles[slot.servoId] = a.clampedDeg
+  } finally {
+    busyServos[slot.servoId] = false
+  }
+}
+
+/** Slider drag: adopt the value locally and schedule the latest value to be sent. */
+function onCtrlInput(slot: CSlot, value: number) {
+  ctrlAngles[slot.servoId] = clampSlot(slot, value)
+  const t = ctrlTimers.get(slot.servoId)
+  if (t) clearTimeout(t)
+  ctrlTimers.set(
+    slot.servoId,
+    setTimeout(() => {
+      ctrlTimers.delete(slot.servoId)
+      void commitCtrl(slot)
+    }, THROTTLE_MS),
+  )
+}
+
+/** Preset buttons jump straight to a value and send immediately (cancels any pending throttle). */
+function ctrlPreset(slot: CSlot, value: number) {
+  const t = ctrlTimers.get(slot.servoId)
+  if (t) {
+    clearTimeout(t)
+    ctrlTimers.delete(slot.servoId)
+  }
+  ctrlAngles[slot.servoId] = clampSlot(slot, value)
+  void commitCtrl(slot)
+}
+
+/** Action buttons blur after click so a stray Space never re-fires them. */
+function presetClick(slot: CSlot, value: number, ev: MouseEvent) {
+  ctrlPreset(slot, value)
+  ;(ev.currentTarget as HTMLElement | null)?.blur()
+}
+
+function ctrlResultText(slot: CSlot): string {
+  const a = ctrlResults[slot.servoId]
+  if (!a) return ''
+  if (a.unconfirmed) return '未确认，可能已执行'
+  if (a.ok) return `已生效${a.clampedDeg != null ? ` · 钳位 ${a.clampedDeg}°` : ''}`
+  return `被拒绝 · ${a.result}`
+}
+
+onBeforeUnmount(() => {
+  for (const t of ctrlTimers.values()) clearTimeout(t)
+  ctrlTimers.clear()
+})
 </script>
 
 <template>
@@ -180,17 +286,114 @@ const summary = computed(() => {
       <div>
         <h1>舵机</h1>
         <p>
-          调试用角度槽：每路对应一个 RAM 参数 <code>SERVOn_ANGLE</code>，点「确定并发送」后逐路下发并回读。
-          这是动作类批量，不改变参数集版本。
+          单一舵机页，按能力自动双模：协商到 <code>CAP_SERVO_CTRL</code> 且 v1.3 时走 <code>servo.ctrl</code>（安全钳位、
+          Latest-Wins 节流）；否则回退 v1.2 的 <code>servo.set</code>（<code>SERVOn_ANGLE</code> 逐路下发并回读）。
         </p>
       </div>
-      <div class="count" role="group" aria-label="舵机数量">
-        <button class="step" :disabled="count <= 1" aria-label="减少舵机" @click="setCount(count - 1)">−</button>
-        <span class="cnum"><strong>{{ count }}</strong> 路</span>
-        <button class="step" :disabled="count >= MAX_SERVOS" aria-label="增加舵机" @click="setCount(count + 1)">+</button>
+      <div class="hright">
+        <span class="mode" :class="{ ctrl: ctrlMode }">
+          {{ ctrlMode ? 'servo.ctrl（v1.3）' : 'servo.set（v1.2 回退）' }}
+        </span>
+        <div v-if="!ctrlMode || !(dev.profile?.servos?.length)" class="count" role="group" aria-label="舵机数量">
+          <button class="step" :disabled="count <= 1" aria-label="减少舵机" @click="setCount(count - 1)">−</button>
+          <span class="cnum"><strong>{{ count }}</strong> 路</span>
+          <button class="step" :disabled="count >= MAX_SERVOS" aria-label="增加舵机" @click="setCount(count + 1)">+</button>
+        </div>
       </div>
     </header>
 
+    <!-- v1.3 servo.ctrl mode -->
+    <template v-if="ctrlMode">
+      <div class="summary">
+        <div class="card">
+          <span class="k">当前模式</span>
+          <strong>servo.ctrl</strong>
+          <span class="s">0x33 · 安全钳位回写 · 非幂等不重发</span>
+        </div>
+        <div class="card">
+          <span class="k">舵机数（Profile）</span>
+          <strong>{{ cslots.length }} <small>路</small></strong>
+          <span class="s">{{ dev.profile?.servos?.length ? '来自 hello.profile' : 'Profile 未列，按 pdef 合成' }}</span>
+        </div>
+        <div class="card">
+          <span class="k">过渡时间</span>
+          <strong>{{ durationMs }} <small>ms</small></strong>
+          <span class="s">0 = 固件默认</span>
+        </div>
+      </div>
+
+      <section class="panel">
+        <header class="ph">
+          <h3>角度设定（servo.ctrl）</h3>
+          <div class="dur">
+            <label class="mini" for="servo-dur">过渡时间 ms</label>
+            <input id="servo-dur" class="num" type="number" min="0" max="10000" step="10" v-model.number="durationMs" />
+          </div>
+        </header>
+
+        <div class="grid">
+          <article v-for="slot in cslots" :key="slot.servoId" class="servo">
+            <header class="sh">
+              <b>{{ slot.label }}</b>
+              <span class="mono">servoId={{ slot.servoId }}</span>
+            </header>
+
+            <div class="readout">
+              <strong>{{ ctrlAngles[slot.servoId] ?? '—' }}<small>°</small></strong>
+              <span v-if="busyServos[slot.servoId]" class="tag idle">发送中…</span>
+              <span v-else-if="ctrlResults[slot.servoId]" class="tag" :class="ctrlResults[slot.servoId]!.unconfirmed ? 'bad' : ctrlResults[slot.servoId]!.ok ? 'ok' : 'bad'">
+                {{ ctrlResultText(slot) }}
+              </span>
+            </div>
+
+            <input
+              class="range"
+              type="range"
+              :min="slot.min"
+              :max="slot.max"
+              :step="slot.step"
+              :value="ctrlAngles[slot.servoId] ?? slot.min"
+              :aria-label="`${slot.label} 角度`"
+              @input="onCtrlInput(slot, Number(($event.target as HTMLInputElement).value))"
+            />
+
+            <div class="nrow">
+              <input
+                class="num"
+                type="number"
+                :min="slot.min"
+                :max="slot.max"
+                :step="slot.step"
+                :value="ctrlAngles[slot.servoId]"
+                @input="onCtrlInput(slot, Number(($event.target as HTMLInputElement).value))"
+              />
+              <span class="unit">°</span>
+              <div class="quick">
+                <button
+                  v-for="q in QUICK.filter((v) => v >= slot.min && v <= slot.max)"
+                  :key="q"
+                  class="chip"
+                  :class="{ on: ctrlAngles[slot.servoId] === q }"
+                  @click="presetClick(slot, q, $event)"
+                >
+                  {{ q }}
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <footer class="ffoot">
+          <span class="hint">
+            滑动按 {{ THROTTLE_MS }} ms Latest-Wins 节流，只发送最新值；返回值中的 <code>clampedDeg</code> 会回写滑块。
+            非幂等命令超时只报「未确认，可能已执行」，不会自动重发。
+          </span>
+        </footer>
+      </section>
+    </template>
+
+    <!-- v1.2 servo.set fallback -->
+    <template v-else>
     <div class="summary">
       <div class="card">
         <span class="k">已配置</span>
@@ -290,6 +493,7 @@ const summary = computed(() => {
       <code>2004 UNSUPPORTED_PARAM</code>，不会影响已实现的通道。idle/未 Arm 时固件只记录目标角度、不输出 PWM，
       Arm 后才按门控生效。路数保存在本机浏览器（换端口不丢）。
     </p>
+    </template>
   </div>
 </template>
 
@@ -305,6 +509,10 @@ const summary = computed(() => {
 .step { width: 28px; height: 28px; border-radius: 7px; border: 1px solid var(--bd2); background: var(--panel); color: var(--tx2); font-size: 16px; line-height: 1; cursor: pointer; }
 .step:hover:not(:disabled) { border-color: var(--ac); color: var(--ac-tx); }
 .step:disabled { opacity: .4; cursor: default; }
+.hright { display: flex; align-items: center; gap: 10px; }
+.mode { font-size: 11px; padding: 4px 9px; border-radius: 999px; background: var(--panel2); color: var(--tx3); border: 1px solid var(--bd); white-space: nowrap; }
+.mode.ctrl { background: var(--ac-tint); color: var(--ac-tx); border-color: var(--ac); }
+.dur { display: flex; align-items: center; gap: 8px; }
 .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .card { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px; border: 1px solid var(--bd); border-radius: var(--radius); background: var(--panel); box-shadow: var(--sh); }
 .card.warnish { border-color: color-mix(in srgb, var(--err) 45%, var(--bd)); }

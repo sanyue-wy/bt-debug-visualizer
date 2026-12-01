@@ -4,6 +4,7 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 export const routes = [
   { path: '/', redirect: '/pid' },
   { path: '/overview', name: '总览', component: () => import('./views/OverviewView.vue') },
+  { path: '/workbench', name: '工作台', component: () => import('./views/WorkbenchView.vue') },
   { path: '/pid', name: '电机 PID', component: () => import('./views/PidView.vue') },
   { path: '/gyro', name: '陀螺仪', component: () => import('./views/GyroView.vue') },
   { path: '/vehicle', name: '整车', component: () => import('./views/VehicleView.vue') },
