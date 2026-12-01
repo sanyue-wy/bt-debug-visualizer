@@ -460,13 +460,24 @@ export interface AutotuneStartReq {
   motorId: number
   confirm: AutotuneConfirm
 }
+export interface AutotuneParamFit {
+  id?: string
+  kp: number
+  ki: number
+  kd: number
+}
 export interface AutotuneStatusView {
-  runId: string
+  runId?: string
+  /** TunePhase, snake_case: idle/precheck/stepping/fitting/applying/verifying/done/aborted. */
   phase: string
   round: number
   maxRounds: number
-  fitted?: { kp: number; ki: number; kd: number } | null
+  stepIndex?: number
+  /** Session emits `ParamFit[]`; the WS-contract summary shows a single triple — accept both. */
+  fitted?: AutotuneParamFit | AutotuneParamFit[] | null
   lastOvershootPct?: number | null
+  abort?: string | null
+  message?: string | null
 }
 export interface AutotuneCommitResult {
   applied: { kp: number; ki: number; kd: number }[]

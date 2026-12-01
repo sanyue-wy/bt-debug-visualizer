@@ -258,7 +258,10 @@ function confirmLines(a: string): { label: string; value: string }[] {
   return [{ label: '底盘整定前置', value: '车轮离地（整车悬空）' }]
 }
 
-const autotuneRunning = computed(() => ['starting', 'running', 'tuning'].includes(dev.autotune.phase))
+// TunePhase is snake_case: precheck/stepping/fitting/applying/verifying are all "in flight".
+const autotuneRunning = computed(() =>
+  ['starting', 'precheck', 'stepping', 'fitting', 'applying', 'verifying', 'running', 'tuning'].includes(dev.autotune.phase),
+)
 const autotuneDone = computed(() => dev.autotune.phase === 'done')
 
 async function startAutotune() {

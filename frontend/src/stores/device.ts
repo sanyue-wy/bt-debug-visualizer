@@ -910,9 +910,13 @@ export const useDevice = defineStore('device', () => {
       autotune.phase = r.data.phase
       autotune.round = r.data.round
       autotune.maxRounds = r.data.maxRounds
-      autotune.fitted = r.data.fitted ?? null
+      // `fitted` may arrive as one triple (contract) or an array of `ParamFit` sessions.
+      const raw = r.data.fitted
+      const fit = Array.isArray(raw) ? raw[0] : raw
+      autotune.fitted = fit ? { kp: fit.kp, ki: fit.ki, kd: fit.kd } : null
       autotune.lastOvershootPct = r.data.lastOvershootPct ?? null
-      if (['done', 'failed', 'cancelled', 'idle', 'error'].includes(r.data.phase)) stopAutotunePolling()
+      // Terminal phases (TunePhase snake_case): done / aborted; `idle` means not running.
+      if (['done', 'aborted', 'idle'].includes(r.data.phase)) stopAutotunePolling()
     }
     autotuneTimer = setInterval(() => void tick(), 1000)
     void tick()
