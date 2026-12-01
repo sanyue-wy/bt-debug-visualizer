@@ -232,6 +232,38 @@ WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_met
 `session::v13_actions::chassis_speed_is_bounded_per_mode_by_its_own_unit_envelope`
 （在**线缆字节**上断言 mode 2 的 400 被钳到 90、mode 1 的 400 原样保留）。
 
+### 5.7 第三轮对表：`value` 量纲、升降行程与两个"看起来像 bug"的行为
+
+`car` 按固件逐条确认后，本轮又收敛了三处：
+
+1. **`0x34` 的 `value` 量纲**：`mode 1` = **距离 mm 带符号**（负 = 后退），`mode 2` = **角度 deg
+   带符号**；`mode 3` 差速底盘直接回 `1 Range`。与 §5.6 对 `speed` 的结论一致 —— 上位机按
+   同一口径处理（前端已拆成 直行距离 / 转向角度 两组）。
+2. **运动模式的 `value = 0` 是非法目标**：固件对 `MoveStraight`/`Turn` 只把 `== 0.0f` 判为非法
+   （回 `1 Range`），其余原样进 `CMotion_Begin`。已本地拒绝（新变体
+   `MotionDenied::ZeroMovingValue` → `2002`，理由提示改用 `mode 0`），前端对应按钮置灰；
+   `mode 0`（停）的 0 目标照常放行。
+3. **升降行程写死到固件上限**：`0x32 motor_id=4 mode=2` 走 `Lift_SetHeight`，超出 `[0, 200]`
+   回 `1 (Range)` **并且会置位 `LIFT_FAULT_RANGE` 故障标志**（`lift.c:211`）—— 越界下发不只是
+   本次被拒，还会留下故障状态影响后续动作。样例 Profile 的升降 `position_mm` 由 `{0,300}`
+   收到 **`{0,200}`**（= `LIFT_TRAVEL_MAX_MM`），与其配套的 `autotune.soft_limit_mm` 原为 `300`
+   （**高于行程上限 ⇒ 保护永不触发**）一并收到 `200`；并新增 `validate` 规则：
+   `autotune.soft_limit_mm` 超出目标轴行程上限即**加载判非法**，避免复发。
+
+**底盘行程是上位机包络，不是固件约束**：固件对底盘距离/角度**不做任何静默钳位**（全仓无作用于
+底盘的行程上限常量）。`chassis.max_distance_mm / max_turn_deg` 属上位机主动收紧的安全包络，
+与单轮 ±400 同类，报告与 `ADD_NEW_DEVICE.md` 均已按此标注，不写成"真机能力上限"。
+
+**两个会被误当成 bug 的行为**（测试与现场须知）：
+
+- **`timeout_ms = 0` 不是"不限时"，是自动估算**：`CMotion_EstimateTimeout` =
+  `(|target| / |speed|) * 2 + 2 s`，上限 **60 s**，速度 ≤ 0 时兜底 15 s。已修正
+  `docs/ws_v13_contract.md` 里原先写成"一直执行到停止指令/看门狗"的那一行（**那行是错的**），
+  UI 的超时输入加 `min=1` 并在填 0 时提示。
+- **`FB_GUARD_EN == 1` 且 300 ms 无编码器帧增长 → 急停 + 推 `CMD_STATE(FAULT, 0x10)`**：
+  慢速、被挡、顶死时会"走一半自己停了并报 `0x10`"，**是设计行为不是故障**（reason 码上位机
+  已按 §2.1 的 reason 表渲染）。现场测试不要当成 flaky。
+
 ---
 
 ## 6. 验收证据

@@ -60,6 +60,10 @@ pub enum MotionDenied {
     /// one field for mm/s and deg/s). Sending the translation envelope to a rotation mode is a
     /// silent unit mismatch, so the action is refused instead.
     SpeedNotDeclared { target: MotionTarget, mode: u8 },
+    /// A **moving** `mode` (`1`/`2`/`3`) with `value == 0`: the firmware answers `1 (Range)` —
+    /// both `ChassisMotion_MoveStraight` and `ChassisMotion_Turn` treat a zero target as invalid.
+    /// Stop is `mode = 0`; refusing here keeps that off the wire.
+    ZeroMovingValue { target: MotionTarget, mode: u8 },
 }
 
 impl MotionDenied {
@@ -68,7 +72,8 @@ impl MotionDenied {
             // The host refuses to send a value/mode the device will not accept (2002).
             MotionDenied::UnknownTarget { .. }
             | MotionDenied::ModeNotAccepted { .. }
-            | MotionDenied::SpeedNotDeclared { .. } => DOWNSTREAM_OUT_OF_RANGE,
+            | MotionDenied::SpeedNotDeclared { .. }
+            | MotionDenied::ZeroMovingValue { .. } => DOWNSTREAM_OUT_OF_RANGE,
             // "违背门禁规则，操作被拒绝" (contract §4 铁律 5: 无交集即拒绝) — 3002.
             MotionDenied::NoIntersection { .. } => GATE_RULE_VIOLATION,
         }
@@ -80,7 +85,8 @@ impl MotionDenied {
             MotionDenied::UnknownTarget { target }
             | MotionDenied::ModeNotAccepted { target, .. }
             | MotionDenied::NoIntersection { target, .. }
-            | MotionDenied::SpeedNotDeclared { target, .. } => *target,
+            | MotionDenied::SpeedNotDeclared { target, .. }
+            | MotionDenied::ZeroMovingValue { target, .. } => *target,
         }
     }
 }
@@ -104,6 +110,12 @@ impl std::fmt::Display for MotionDenied {
                     f,
                     "该机型未声明 {target:?} 模式 {mode} 的速度区间（0x34 的 speed 在 mode 2 下是 deg/s，\
                      在 mode 1/3 下是 mm/s），拒绝下发"
+                )
+            }
+            MotionDenied::ZeroMovingValue { target, mode } => {
+                write!(
+                    f,
+                    "{target:?} 模式 {mode} 的目标为 0（固件对运动指令的 0 目标回 Range）；不动的语义请用停止 (mode 0)"
                 )
             }
         }
@@ -216,6 +228,14 @@ pub fn effective_chassis_limit(
         }
     };
     intersect_or_refuse(base, gate, target, mode)
+}
+
+/// A **moving** `0x34` mode with a zero target: the firmware refuses it (`1 Range`), so the host
+/// does too instead of round-tripping a guaranteed rejection. `mode 0` (stop) is the command that
+/// means "don't move"; its target is pinned to 0 by [`effective_chassis_limit`] and always passes.
+pub fn refuse_zero_moving_value(mode: u8, value: f32) -> Option<MotionDenied> {
+    (mode != MODE_STOP && value == 0.0)
+        .then_some(MotionDenied::ZeroMovingValue { target: MotionTarget::Chassis, mode })
 }
 
 /// Allowed magnitude for the `0x34` **`speed`** field of a given `mode`, intersected with `gate`.
@@ -456,6 +476,22 @@ mod tests {
         assert_eq!(denied.code(), DOWNSTREAM_OUT_OF_RANGE);
         // Translation is unaffected by the rotation field.
         assert!(effective_chassis_speed_limit(&p, 1, GATE_OPEN).is_ok());
+    }
+
+    #[test]
+    fn a_moving_mode_with_a_zero_target_is_refused_like_the_firmware_does() {
+        assert_eq!(
+            refuse_zero_moving_value(1, 0.0),
+            Some(MotionDenied::ZeroMovingValue { target: MotionTarget::Chassis, mode: 1 })
+        );
+        assert_eq!(
+            refuse_zero_moving_value(2, 0.0),
+            Some(MotionDenied::ZeroMovingValue { target: MotionTarget::Chassis, mode: 2 })
+        );
+        // Stop is the command that means "don't move".
+        assert_eq!(refuse_zero_moving_value(0, 0.0), None);
+        // Any real target passes.
+        assert_eq!(refuse_zero_moving_value(1, -0.5), None);
     }
 
     #[test]

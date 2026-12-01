@@ -53,12 +53,19 @@
       "limits": { "speed_mmps": { "min": -600, "max": 600 },
                   "position_mm": { "min": 0, "max": 0 },
                   "open_loop_pct": { "min": -100, "max": 100 } },
-      "encoder_cpr": 1320, "inv_bit": 0 }
+      "encoder_cpr": 1320, "inv_bit": 0 },
+
+    { "id": 4, "name": "升降", "kind": "lift", "modes": [0, 2], "unit": "mm/s",
+      // 升降只接受 停/位置；position 区间**写死到固件行程上限**，别留口子：
+      // 越界下发不只是本次被拒，还会在固件里置位故障标志，影响后续动作。
+      "limits": { "speed_mmps": { "min": -80, "max": 80 },
+                  "position_mm": { "min": 0, "max": 200 },   // = LIFT_TRAVEL_MAX_MM
+                  "open_loop_pct": { "min": -30, "max": 30 } } }
   ],
 
   "servos": [                           // 0x33 舵机（按 servo_id 索引，0 = 铲斗）
     { "id": 0, "name": "铲斗", "unit": "deg",
-      "request_deg":   { "min": 0, "max": 270 },   // 超出直接拒发
+      "request_deg":   { "min": 0, "max": 270 },   // 超出由上位机与固件**钳位**（不是拒发）
       "soft_limit_deg":{ "min": 5, "max": 260 },   // 固件钳位，回包 clamped_deg 必须回写滑块
       "home_deg": 135, "max_duration_ms": 2000 }
   ],
@@ -66,6 +73,8 @@
   "chassis": {                          // 0x34 底盘
     "kind": "diff",                     // diff | mecanum（差速 mode=3 横移返回 1）
     "modes": [0, 1, 2],                 // 接受的动作；0=停 恒可用
+    // 行程/角度上限是**上位机主动收紧的安全包络**：固件对底盘距离/角度不做静默钳位，
+    // 只把 0 判为非法（回 1 Range，上位机已本地拒绝）。
     "max_distance_mm": 2000, "max_turn_deg": 360, "max_strafe_mm": 0,
     "speed_mmps": { "min": 30, "max": 300 },        // mode 1/3 的 speed，mm/s（min 是固件最小启动速度）
     "max_speed_mmps": 500,
@@ -87,7 +96,8 @@
     "max_overshoot_pct": 50.0,          // 超过即 ESTOP 并回滚本轮（仅 RAM）
     "speed_loop":    { "kp": "LIFT_SPD_KP", "ki": "LIFT_SPD_KI", "kd": "LIFT_SPD_KD" },
     "position_loop": { "kp": "LIFT_POS_KP", "ki": "LIFT_POS_KI", "kd": "LIFT_POS_KD" },
-    "soft_limit_mm": 300.0, "max_rounds": 4,
+    "soft_limit_mm": 150.0,             // 必须 ≤ 该轴 position_mm 上限（超了保护永不触发，加载即判非法）
+    "max_rounds": 4,
     "preconditions": { "wheels_off_ground": false, "homed": true,
                        "start_mid_travel": true, "soft_limit_guard": true }
   }

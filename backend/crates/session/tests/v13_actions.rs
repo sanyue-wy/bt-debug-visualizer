@@ -330,6 +330,24 @@ async fn chassis_speed_is_bounded_per_mode_by_its_own_unit_envelope() {
     assert_eq!(seen[1], (2, 90.0, 90.0), "mode 2 的 speed 是 deg/s，请求 400 必须钳到 90");
 }
 
+/// The firmware answers a **zero target** on a moving chassis mode with `1 (Range)`, so the host
+/// refuses it locally: nothing goes on the wire and the reason names the stop command.
+#[tokio::test]
+async fn chassis_moving_mode_with_a_zero_target_never_reaches_the_wire() {
+    let mut h = Harness::with_caps(CAP_CHASSIS_DIFF, |_req| Vec::new());
+    let mut send = h.sender();
+
+    for mode in [1u8, 2] {
+        let err = h.session.chassis_move(mode, 0.0, 100.0, 0, &mut send).await.unwrap_err();
+        assert_eq!(err.code, errors::DOWNSTREAM_OUT_OF_RANGE, "mode {mode} 的 0 目标必须本地拒绝");
+    }
+    assert_eq!(h.sent(), 0);
+    // Stop (mode 0) with a zero target is the legitimate "don't move" command.
+    let stop = h.session.chassis_move(0, 0.0, 0.0, 0, &mut send).await;
+    assert_eq!(h.sent_to(CMD_CHASSIS_MOVE), 1, "停止仍要下发");
+    drop(stop);
+}
+
 #[tokio::test]
 async fn undeclared_actuator_or_mode_is_refused_before_the_wire() {
     let mut h = Harness::with_caps(

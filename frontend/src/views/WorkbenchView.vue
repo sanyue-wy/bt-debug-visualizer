@@ -164,17 +164,21 @@ const maxTurnDeg = computed(() => chassisProfile.value?.maxTurnDeg ?? 0)
 /** The rotation envelope (`0x34` `speed` in deg/s); `null` = not declared by this profile. */
 const rotateSpeed = computed(() => chassisProfile.value?.rotateSpeedDps ?? null)
 
+const chassisValueFor = (mode: number) => (mode === 2 ? chassis.angle : distToWire(chassis.distance))
+const chassisSpeedFor = (mode: number) => (mode === 2 ? chassis.turnSpeed : chassis.lineSpeed)
+
 /**
- * A mode is sendable when the profile accepts it *and* declares the envelope its speed field
- * needs; a turn with no declared deg/s range stays disabled (fail-closed, mirrors the gate).
+ * A mode is sendable when the profile accepts it, the target is non-zero, and the envelope its
+ * speed field needs is declared; a turn with no declared deg/s range stays disabled (fail-closed,
+ * mirrors the gate).
  */
 const chassisModeEnabled = (mode: number) => {
   if (mode === 0) return true
   if (!chassisModes.value.includes(mode)) return false
+  // A moving command with a zero target is refused by the firmware (1 Range) and by the gate.
+  if (chassisValueFor(mode) === 0) return false
   return mode === 2 ? rotateSpeed.value !== null : Boolean(chassisProfile.value?.speedMmps)
 }
-const chassisValueFor = (mode: number) => (mode === 2 ? chassis.angle : distToWire(chassis.distance))
-const chassisSpeedFor = (mode: number) => (mode === 2 ? chassis.turnSpeed : chassis.lineSpeed)
 
 async function chassisMove(mode: number) {
   if (chassisLock.value || !chassisModeEnabled(mode)) return
@@ -416,7 +420,7 @@ onMounted(() => {
           <label>直行速度 <input class="num" type="number" step="10" v-model.number="chassis.lineSpeed" /> mm/s<template v-if="maxSpeed">（≤ {{ maxSpeed }}）</template></label>
           <label>转向角度 <input class="num" type="number" step="15" v-model.number="chassis.angle" /> deg<template v-if="maxTurnDeg">（≤ {{ maxTurnDeg }}）</template></label>
           <label>转向速度 <input class="num" type="number" step="5" v-model.number="chassis.turnSpeed" /> deg/s<template v-if="rotateSpeed">（≤ {{ rotateSpeed.max }}）</template></label>
-          <label>超时 <input class="num" type="number" step="100" v-model.number="chassis.timeoutMs" /> ms</label>
+          <label>超时 <input class="num" type="number" min="1" step="100" v-model.number="chassis.timeoutMs" /> ms<template v-if="chassis.timeoutMs < 1">（0 会被固件当作"自动估算"，不是不限时）</template></label>
         </div>
         <div class="chassis-btns">
           <button class="btn danger" :disabled="chassisLock" @click="onChassis(0, $event)">停止</button>

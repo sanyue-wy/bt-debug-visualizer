@@ -708,6 +708,21 @@ impl ActiveProfile {
                     if a.soft_limit_mm.is_none() {
                         bad("autotune.soft_limit_mm", "升降整定必须给出软限位，否则无法急停保护".into());
                     }
+                    // The guard must be reachable: a soft limit above the axis travel never fires,
+                    // so the run would only ever be stopped by the axis hard limit (which the
+                    // firmware answers with a rejection *and* a latched fault flag).
+                    if let (Some(limit), Some(motor)) = (a.soft_limit_mm, self.motor(a.motor_id)) {
+                        let travel = motor.limits.position_mm;
+                        if travel.max > 0.0 && limit > travel.max {
+                            bad(
+                                "autotune.soft_limit_mm",
+                                format!(
+                                    "软限位 {limit} 超出该轴行程上限 {}（软限位保护永远不会触发）",
+                                    travel.max
+                                ),
+                            );
+                        }
+                    }
                     if !a.preconditions.soft_limit_guard {
                         bad("autotune.preconditions.soft_limit_guard", "升降整定必须启用软限位保护".into());
                     }
@@ -801,7 +816,7 @@ mod tests {
           "limits": { "speed_mmps": { "min": -400.0, "max": 400.0 }, "position_mm": { "min": 0.0, "max": 0.0 }, "open_loop_pct": { "min": -100.0, "max": 100.0 } },
           "encoder_cpr": 330, "inv_bit": 3 },
         { "id": 4, "name": "升降", "kind": "lift", "modes": [0, 2], "unit": "mm/s",
-          "limits": { "speed_mmps": { "min": -80.0, "max": 80.0 }, "position_mm": { "min": 0.0, "max": 300.0 }, "open_loop_pct": { "min": -30.0, "max": 30.0 } } }
+          "limits": { "speed_mmps": { "min": -80.0, "max": 80.0 }, "position_mm": { "min": 0.0, "max": 200.0 }, "open_loop_pct": { "min": -30.0, "max": 30.0 } } }
       ],
       "servos": [
         { "id": 0, "name": "铲斗", "unit": "deg", "request_deg": { "min": 0.0, "max": 270.0 }, "soft_limit_deg": { "min": 60.0, "max": 210.0 }, "home_deg": 135.0, "max_duration_ms": 5000 }
@@ -821,7 +836,7 @@ mod tests {
         "max_overshoot_pct": 50.0,
         "speed_loop": { "kp": "LIFT_SPD_KP", "ki": "LIFT_SPD_KI", "kd": "LIFT_SPD_KD" },
         "position_loop": { "kp": "LIFT_POS_KP", "ki": "LIFT_POS_KI", "kd": "LIFT_POS_KD" },
-        "soft_limit_mm": 300.0,
+        "soft_limit_mm": 200.0,
         "max_rounds": 4,
         "preconditions": { "wheels_off_ground": false, "homed": true, "start_mid_travel": true, "soft_limit_guard": true }
       }
@@ -975,8 +990,10 @@ mod tests {
         assert!(disjoint.is_none(), "无交集时不得放行");
         // mode 2 is refused for a wheel.
         assert!(p.effective_limits(0, 2, LimitRange::new(0.0, 300.0)).is_none());
-        // and accepted for the lift.
-        assert_eq!(p.effective_limits(4, 2, LimitRange::new(0.0, 300.0)).unwrap(), LimitRange::new(0.0, 300.0));
+        // and accepted for the lift — where the profile is the stricter side: the lift travel is
+        // pinned to the firmware's `LIFT_TRAVEL_MAX_MM`, so a gate range wider than that gains
+        // nothing (out-of-range positions are refused *and* latch a fault flag on the device).
+        assert_eq!(p.effective_limits(4, 2, LimitRange::new(0.0, 300.0)).unwrap(), LimitRange::new(0.0, 200.0));
     }
 
     #[test]

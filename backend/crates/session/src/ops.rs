@@ -1265,9 +1265,15 @@ impl Session {
     /// An unknown model is bounded by the conservative ±200 magnitude and is assumed
     /// differential, so `mode = 3` (strafe) is refused rather than guessed.
     fn clamp_chassis_value(&self, mode: u8, value: f32) -> Result<f32, OpsError> {
-        gate::motion::effective_chassis_limit(&self.profile, mode, self.motion_gate_envelope())
+        let clamped = gate::motion::effective_chassis_limit(&self.profile, mode, self.motion_gate_envelope())
             .map(|range| range.clamp(value))
-            .map_err(motion_refused)
+            .map_err(motion_refused)?;
+        // A moving mode with a zero target is refused by the firmware (`1 Range`) — refuse it
+        // here rather than spend a wire round-trip on a guaranteed rejection.
+        match gate::motion::refuse_zero_moving_value(mode, clamped) {
+            Some(denied) => Err(motion_refused(denied)),
+            None => Ok(clamped),
+        }
     }
 
     /// `0x34` speed clamp: by `mode`, since the wire reuses one `speed` field for **mm/s**
