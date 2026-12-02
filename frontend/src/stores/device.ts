@@ -820,7 +820,10 @@ export const useDevice = defineStore('device', () => {
       return null
     }
     if (!capsAllow(cmd)) {
-      const code = capsFallback.value ? 3002 : 2008
+      // `2004 REJECT_UNSUPPORTED_PARAM` is the one existing code meaning "the firmware lacks this
+      // capability" — the same code the backend returns for this request, so the operator never
+      // sees two different numbers for one refusal (contract §4 修正 1).
+      const code = 2004
       pushEvent({
         t: Date.now(),
         type: 'notice',
@@ -828,7 +831,11 @@ export const useDevice = defineStore('device', () => {
         code,
         action: '检查固件能力位与 HELLO 协商',
       })
-      toast('info', '当前固件不支持该动作', `未协商到对应能力位（${code}），已拒绝`)
+      toast(
+        'info',
+        '当前固件不支持该动作',
+        `${capsFallback.value ? '设备为 v1.2 兼容模式（HELLO 无能力位尾部）' : '未协商到对应能力位'}（${code}），已拒绝`,
+      )
       return null
     }
     const r = await request<ActionView>(name, payload, timeoutMs)

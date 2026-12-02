@@ -10,6 +10,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useDevice } from '../stores/device'
 import LiveChart from '../components/LiveChart.vue'
+import { uiMotorNum } from '../utils/ids'
 import {
   CAP_CHASSIS_DIFF,
   CAP_CHASSIS_MECANUM,
@@ -192,6 +193,57 @@ async function chassisMove(mode: number) {
     })
   } finally {
     chassisPending.value = false
+  }
+}
+
+/* ── lift manual control (0x32: mode 2 = position mm, mode 0 = stop) ───────────────────── */
+
+/**
+ * The lift axis is `motor_id = 4` on the wire (`MOTOR_ID_LIFT`), shown to the operator as **5**.
+ * Only `mode 0` and `mode 2` exist on it (`1/3` answer `2 Unsupported`), so the panel offers
+ * exactly those two: a target height and a stop. Everything else (range, whether position mode
+ * is declared at all) comes from the profile — no model name is hard-coded here.
+ */
+const liftMotor = computed(() => motors.value.find((m) => m.kind === 'lift') ?? null)
+const liftPosRange = computed(() => liftMotor.value?.limits.positionMm ?? null)
+const liftMode2 = computed(() => liftMotor.value?.modes.includes(2) ?? false)
+const liftSupported = computed(() => dev.capsAllow(0x32))
+
+const lift = reactive({ target: 100, timeoutMs: 4000 })
+const liftPending = ref(false)
+const liftLock = computed(() => !liftSupported.value || !dev.connected || liftPending.value)
+/** Sending a height needs a declared position mode *and* the capability bit. */
+const liftCanMove = computed(() => !liftLock.value && liftMode2.value)
+const liftStopLock = computed(() => !liftSupported.value || !dev.connected || !liftMotor.value)
+const liftTargetOk = computed(() => {
+  const r = liftPosRange.value
+  const t = lift.target
+  return !!r && Number.isFinite(t) && t >= r.min && t <= r.max
+})
+/** Position read-back comes from the profile's `0x12` channel (`lift_pos_mm` / `lift_tgt_mm`). */
+const liftPos = computed(() => lastOf('lift_pos_mm'))
+const liftTgt = computed(() => lastOf('lift_tgt_mm'))
+const liftFeedbackLive = computed(() => !!dev.series['lift_pos_mm']?.v.length)
+
+async function liftMove() {
+  const motor = liftMotor.value
+  if (!motor || !liftCanMove.value || !liftTargetOk.value) return
+  liftPending.value = true
+  try {
+    await dev.motorCtrl({ motorId: motor.id, mode: 2, target: lift.target, timeoutMs: lift.timeoutMs })
+  } finally {
+    liftPending.value = false
+  }
+}
+
+async function liftStop() {
+  const motor = liftMotor.value
+  if (!motor || liftStopLock.value) return
+  liftPending.value = true
+  try {
+    await dev.motorCtrl({ motorId: motor.id, mode: 0, target: 0, timeoutMs: 0 })
+  } finally {
+    liftPending.value = false
   }
 }
 
@@ -395,7 +447,7 @@ onMounted(() => {
         <h3>单电机闭环</h3>
         <div v-if="motors.length > 1" class="motor-pick">
           <button v-for="(m, i) in motors" :key="m.id" class="chip" :class="{ on: i === activeMotorIdx }" @click="activeMotorIdx = i">
-            {{ m.name || `电机 ${m.id}` }}
+            {{ m.name || `电机 ${uiMotorNum(m.id)}` }}
           </button>
         </div>
         <span v-else-if="activeMotor" class="mini">{{ activeMotor.name }} · {{ activeMotor.kind }} · {{ activeMotor.unit }}</span>
@@ -440,6 +492,59 @@ onMounted(() => {
           线上 `0x34` 的 value/speed 量纲随 mode 变：mode 1（前后）/ 3（横移）是 {{ distUnit }}/mm/s，
           <strong>mode 2（原地转）是 deg / deg/s</strong>，故两者分开填写；显示单位 {{ distUnit }} 由 Profile 的
           displayUnit 决定，下发前自动换算回 mm。转向速度未在 Profile 声明时该按钮保持置灰。
+        </p>
+      </div>
+    </section>
+
+    <!-- Lift manual control (0x32) -->
+    <section class="panel">
+      <header class="ph">
+        <h3>升降手控</h3>
+        <span class="mini">
+          0x32 · 位置(mode 2, mm) / 停(mode 0) · 操作号
+          {{ liftMotor ? uiMotorNum(liftMotor.id) : '—' }}<template v-if="liftMotor">（线缆 motor_id {{ liftMotor.id }}）</template>
+        </span>
+      </header>
+      <div class="body">
+        <p class="notice">
+          <strong>上电前必须把丝杆放到机械最低位置。</strong>
+          本固件上电位置即零点（LIFT_ZERO_AT_POWERUP=1），任何路径都不会回零 ——
+          下面的位置是<strong>相对上电零点的行程</strong>，不是机械绝对高度。
+        </p>
+        <p v-if="!liftSupported" class="notice">未协商到 CAP_MOTOR_CTRL，升降手控不可用。</p>
+        <p v-else-if="!liftMotor" class="notice">Profile 未声明升降轴（kind = lift），手控不可用。</p>
+        <p v-else-if="!liftMode2" class="notice">该机型未声明升降位置模式（mode 2），只能停止。</p>
+
+        <div class="readouts">
+          <div class="ro"><span class="k">当前位置 (mm)</span><strong class="mono">{{ liftPos }}</strong></div>
+          <div class="ro"><span class="k">目标位置 (mm)</span><strong class="mono">{{ liftTgt }}</strong></div>
+        </div>
+        <p v-if="liftMotor && !liftFeedbackLive" class="mini">
+          未收到 0x12 遥测：到「遥测通道」勾选它之后才有位置回显（不影响下发）。
+        </p>
+
+        <div class="chassis-form">
+          <label>
+            目标高度
+            <input
+              class="num" type="number" step="5"
+              :min="liftPosRange?.min ?? 0" :max="liftPosRange?.max ?? 0"
+              v-model.number="lift.target"
+            /> mm<template v-if="liftPosRange">（{{ liftPosRange.min }}–{{ liftPosRange.max }}）</template>
+          </label>
+          <label>超时 <input class="num" type="number" min="0" step="500" v-model.number="lift.timeoutMs" /> ms</label>
+        </div>
+        <div class="chassis-btns">
+          <button class="btn primary" :disabled="!liftCanMove || !liftTargetOk" @click="liftMove(); blurEv($event)">
+            移动到 {{ lift.target }} mm
+          </button>
+          <button class="btn danger" :disabled="liftStopLock" @click="liftStop(); blurEv($event)">停止</button>
+          <span v-if="liftPending" class="mini">发送中，等待应答…</span>
+        </div>
+        <p class="mini">
+          升降只接受 停(0) / 位置(2)：mode 1/3 固件回 <code>2 Unsupported</code>，故面板不提供。
+          超时填 0 = 固件自动估算（不是"不限时"）。位置超出区间时上位机会钳位；固件对 &gt; 行程上限
+          的位置不只会拒绝，还会置位故障标志，所以这里按 Profile 上限约束输入。
         </p>
       </div>
     </section>
@@ -490,7 +595,10 @@ onMounted(() => {
         <template v-if="autotuneEnabled">
           <div class="at-controls">
             <span class="ro-inline">执行器 <b>{{ actuatorName(actuator) }}</b></span>
-            <span class="ro-inline">电机 id <b class="mono">{{ autotune?.motorId ?? '—' }}</b></span>
+            <span class="ro-inline">
+              电机 <b class="mono">{{ autotune ? uiMotorNum(autotune.motorId) : '—' }}</b>
+              <template v-if="autotune">（线缆 motor_id {{ autotune.motorId }}）</template>
+            </span>
             <button class="btn primary" :disabled="autotuneRunning" @click="startAutotune(); blurEv($event)">开始整定</button>
             <button class="btn danger" :disabled="!autotuneRunning" @click="dev.autotuneCancel(); blurEv($event)">取消（回滚本轮）</button>
           </div>

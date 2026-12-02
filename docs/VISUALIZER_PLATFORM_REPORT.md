@@ -51,7 +51,8 @@
 | `frontend/src/stores/device.ts` | v1.3 状态与动作封装；`capsAllow(cmd)` 作为前端 `0x31..0x34` 唯一发送点 |
 | `frontend/src/App.vue` | 顶栏急停（不可用时可见但置灰）、纯 PING RTT + 三段延迟、`linkType`/`linkName`、未知机型保守限幅提示、急停红条 |
 | `frontend/src/views/ServoView.vue` | **单一舵机页双模**：有 `CAP_SERVO_CTRL` 走 `servo.ctrl`（30–50 ms Latest-Wins、`clampedDeg` 回写），否则回退 `servo.set`（`SERVO1..8_ANGLE`） |
-| `frontend/src/views/WorkbenchView.vue`（新） | 能力驱动工作台：Profile/遥测通道/单电机闭环（复用 `LiveChart.vue`）/整车/UID 档案/AutoTuner 面板；零机型硬编码 |
+| `frontend/src/views/WorkbenchView.vue`（新） | 能力驱动工作台：Profile/遥测通道/单电机闭环（复用 `LiveChart.vue`）/整车/**升降手控**/UID 档案/AutoTuner 面板；零机型硬编码 |
+| `frontend/src/utils/ids.ts`（新） | 操作号（1 起：底盘 1–4、升降 5、舵机 1）→ 线缆号（0 起）的 UI 层换算；协议/金样/后端一个字节不动 |
 | `docs/ADD_NEW_DEVICE.md`（新） | 新增机型「只加配置不改代码」的完整步骤 |
 
 ---
@@ -351,8 +352,9 @@ transport 14 + `sim_firmware` 9、bt-debugd（含 golden/AC）若干。
    `config/gate/*` 规则文件尚不含运动幅度，故 `Session` 传入中性（无界）包络，
    实际生效的是"Profile 上下限 + 保守回退"。日后在 gate 文件里加运动幅度即可**无需改代码**生效。
 2. **急停残余延迟**：见 §5.3 #6（in-flight 请求不可抢占，上限 `action_timeout_ms`）。
-3. **前端本地拒绝码**：T4 的 `capsAllow` 在本地拒绝时提示文案取 `2008/3002`；真正上线前一律由后端
-   以 `2004` 拒绝。语义重复但不影响安全（两者都在既有错误码表内），后续统一为 `2004` 更整洁。
+3. ~~**前端本地拒绝码**：T4 的 `capsAllow` 在本地拒绝时提示文案取 `2008/3002`~~ —— **已统一为
+   `2004`**（实机联调前修）：与后端对同一请求返回的拒绝码一致，操作员不会为同一个拒绝看到两个
+   不同的码；文案仍区分"v1.2 兼容模式"与"未协商到能力位"。
 4. **`--all-targets` 下的历史 warning**：`crates/framing/examples/gen_fixtures.rs`（`ptr_arg`）与
    `bin/bt-debugd/tests/phase4_ac.rs`（4 处 `field_reassign_with_default`）在
    `cargo clippy --workspace **--all-targets**` 下仍报 warning。**门禁命令**

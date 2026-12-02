@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useDevice } from '../stores/device'
+import { uiServoNum } from '../utils/ids'
 import { CAP_SERVO_CTRL } from '../types/protocol'
 import type { ActionView, WriteOutcome } from '../types/protocol'
 
@@ -192,7 +193,7 @@ interface CSlot {
 const cslots = computed<CSlot[]>(() => {
   const prof = dev.profile?.servos ?? []
   if (prof.length) {
-    return prof.map((s) => ({ servoId: s.id, label: s.name || `舵机 ${s.id}`, min: s.requestDeg.min, max: s.requestDeg.max, step: 1 }))
+    return prof.map((s) => ({ servoId: s.id, label: s.name || `舵机 ${uiServoNum(s.id)}`, min: s.requestDeg.min, max: s.requestDeg.max, step: 1 }))
   }
   const out: CSlot[] = []
   for (let i = 1; i <= count.value; i++) {
@@ -335,7 +336,7 @@ onBeforeUnmount(() => {
           <article v-for="slot in cslots" :key="slot.servoId" class="servo">
             <header class="sh">
               <b>{{ slot.label }}</b>
-              <span class="mono">servoId={{ slot.servoId }}</span>
+              <span class="mono">舵机 {{ uiServoNum(slot.servoId) }}（线缆 servo_id {{ slot.servoId }}）</span>
             </header>
 
             <div class="readout">
