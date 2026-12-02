@@ -61,13 +61,13 @@
       // 注意"位置"是**相对上电零点**的行程（固件 LIFT_ZERO_AT_POWERUP=1，上电即零点、
       // 回零状态位恒为 DONE），不是机械绝对高度 —— 标 UI 时别当绝对高度用。
       "limits": { "speed_mmps": { "min": -80, "max": 80 },
-                  "position_mm": { "min": 0, "max": 200 },   // = LIFT_TRAVEL_MAX_MM
+                  "position_mm": { "min": 0, "max": 253 },   // = LIFT_TRAVEL_MAX_MM（标定值）
                   "open_loop_pct": { "min": -30, "max": 30 } } }
   ],
 
   "servos": [                           // 0x33 舵机（按 servo_id 索引，0 = 铲斗）
     { "id": 0, "name": "铲斗", "unit": "deg",
-      "request_deg":   { "min": 0, "max": 270 },   // 超出由上位机与固件**钳位**（不是拒发）
+      "request_deg":   { "min": 90, "max": 180 },  // 机械有效行程；超出由上位机与固件**钳位**（不是拒发）
       "soft_limit_deg":{ "min": 5, "max": 260 },   // 固件钳位，回包 clamped_deg 必须回写滑块
       "home_deg": 135, "max_duration_ms": 2000 }
   ],

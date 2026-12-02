@@ -816,10 +816,10 @@ mod tests {
           "limits": { "speed_mmps": { "min": -400.0, "max": 400.0 }, "position_mm": { "min": 0.0, "max": 0.0 }, "open_loop_pct": { "min": -100.0, "max": 100.0 } },
           "encoder_cpr": 330, "inv_bit": 3 },
         { "id": 4, "name": "升降", "kind": "lift", "modes": [0, 2], "unit": "mm/s",
-          "limits": { "speed_mmps": { "min": -80.0, "max": 80.0 }, "position_mm": { "min": 0.0, "max": 200.0 }, "open_loop_pct": { "min": -30.0, "max": 30.0 } } }
+          "limits": { "speed_mmps": { "min": -80.0, "max": 80.0 }, "position_mm": { "min": 0.0, "max": 253.0 }, "open_loop_pct": { "min": -30.0, "max": 30.0 } } }
       ],
       "servos": [
-        { "id": 0, "name": "铲斗", "unit": "deg", "request_deg": { "min": 0.0, "max": 270.0 }, "soft_limit_deg": { "min": 60.0, "max": 210.0 }, "home_deg": 135.0, "max_duration_ms": 5000 }
+        { "id": 0, "name": "铲斗", "unit": "deg", "request_deg": { "min": 90.0, "max": 180.0 }, "soft_limit_deg": { "min": 90.0, "max": 180.0 }, "home_deg": 135.0, "max_duration_ms": 5000 }
       ],
       "chassis": { "kind": "diff", "modes": [0, 1, 2], "max_distance_mm": 2000.0, "max_turn_deg": 360.0, "max_strafe_mm": 0.0, "speed_mmps": { "min": 30.0, "max": 400.0 }, "max_speed_mmps": 400.0, "rotate_speed_dps": { "min": 5.0, "max": 90.0 } },
       "params": {
@@ -993,7 +993,7 @@ mod tests {
         // and accepted for the lift — where the profile is the stricter side: the lift travel is
         // pinned to the firmware's `LIFT_TRAVEL_MAX_MM`, so a gate range wider than that gains
         // nothing (out-of-range positions are refused *and* latch a fault flag on the device).
-        assert_eq!(p.effective_limits(4, 2, LimitRange::new(0.0, 300.0)).unwrap(), LimitRange::new(0.0, 200.0));
+        assert_eq!(p.effective_limits(4, 2, LimitRange::new(0.0, 300.0)).unwrap(), LimitRange::new(0.0, 253.0));
     }
 
     #[test]

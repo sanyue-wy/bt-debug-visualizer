@@ -509,11 +509,17 @@ mod tests {
     #[test]
     fn servo_range_is_the_profile_request_window() {
         let p = example();
-        assert_eq!(effective_servo_limit(&p, 0, GATE_OPEN).unwrap(), LimitRange::new(0.0, 270.0));
+        // The calibrated mechanical travel (`SERVO_MIN_DEG`/`SERVO_MAX_DEG`), not 0..270.
+        assert_eq!(effective_servo_limit(&p, 0, GATE_OPEN).unwrap(), LimitRange::new(90.0, 180.0));
+        // A gate window wider than the request window gains nothing: the profile is the stricter side.
+        assert_eq!(
+            effective_servo_limit(&p, 0, LimitRange::new(0.0, 270.0)).unwrap(),
+            LimitRange::new(90.0, 180.0)
+        );
         // gate tighter than the request window.
         assert_eq!(
-            effective_servo_limit(&p, 0, LimitRange::new(90.0, 180.0)).unwrap(),
-            LimitRange::new(90.0, 180.0)
+            effective_servo_limit(&p, 0, LimitRange::new(120.0, 150.0)).unwrap(),
+            LimitRange::new(120.0, 150.0)
         );
         // unknown model has no servos.
         assert!(matches!(

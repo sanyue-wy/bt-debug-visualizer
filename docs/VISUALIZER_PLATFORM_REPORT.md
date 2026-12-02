@@ -169,7 +169,7 @@ WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_met
    `v13_actions::shipped_profile_lift_is_position_only_and_its_tune_is_refused_up_front`
    （直接读**已封存的**样例 Profile，断言升降 `modes == [0,2]` 且 `new` 前置拒绝）。
    **位置模式（`mode 2`）辨识尚未实现**，见 §7。
-3. **舵机越界是"钳位"而非"拒绝"**：固件把请求角钳到 `[0,270]` 并以 `clamped_deg` 回读；
+3. **舵机越界是"钳位"而非"拒绝"**：固件把请求角钳到机械有效行程（**标定后 `[90,180]`**，原为 `[0,270]`）并以 `clamped_deg` 回读；
    上位机 `servo_request_angle` 同样钳位为上限、UI 采用回读值，与 `pdef` 注释
    「Firmware clamp; the device answers with `clamped_deg`」一致 —— **双方同向，无需改动**。
 
@@ -249,10 +249,10 @@ WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_met
    （回 `1 Range`），其余原样进 `CMotion_Begin`。已本地拒绝（新变体
    `MotionDenied::ZeroMovingValue` → `2002`，理由提示改用 `mode 0`），前端对应按钮置灰；
    `mode 0`（停）的 0 目标照常放行。
-3. **升降行程写死到固件上限**：`0x32 motor_id=4 mode=2` 走 `Lift_SetHeight`，超出 `[0, 200]`
+3. **升降行程写死到固件上限**：`0x32 motor_id=4 mode=2` 走 `Lift_SetHeight`，超出 `[0, 253]`
    回 `1 (Range)` **并且会置位 `LIFT_FAULT_RANGE` 故障标志**（`lift.c:211`）—— 越界下发不只是
    本次被拒，还会留下故障状态影响后续动作。样例 Profile 的升降 `position_mm` 由 `{0,300}`
-   收到 **`{0,200}`**（= `LIFT_TRAVEL_MAX_MM`），与其配套的 `autotune.soft_limit_mm` 原为 `300`
+   收到 **`{0,253}`**（= `LIFT_TRAVEL_MAX_MM`，2026-12-02 标定值），与其配套的 `autotune.soft_limit_mm` 原为 `300`
    （**高于行程上限 ⇒ 保护永不触发**）一并收到 `200`；并新增 `validate` 规则：
    `autotune.soft_limit_mm` 超出目标轴行程上限即**加载判非法**，避免复发。
 
@@ -270,7 +270,7 @@ WS JSON 视图的**唯一构造点**（`ActionView`/`ProfileView`/`telemetry_met
 `Lift_GetHomingState()`；而该状态位在当前配置下 `lift.c:99` 就把状态置为 `LIFT_HOMING_DONE`
 ——**不是"检查通过"，是这个检查没有分辨力**。因此：
 
-- `[0,200]` 是**相对任意原点**的区间，"100 mm"相对的是上电那一刻（除非此前刚跑过起跑/自检回零）；
+- `[0,253]` 是**相对任意原点**的区间，"100 mm"相对的是上电那一刻（除非此前刚跑过起跑/自检回零）；
 - 上位机侧对应的动作是：**UI 把升降位置标为"相对上电零点的行程"而非绝对高度**，并要求
   **上电前把平台放到机械最低位置**（已写进升降手控面板、整定确认框与契约行）；真机验证位置
   指令时，零点就是那次上电的位置 —— 本配置**没有"先跑一次回零"这条路径**（旧记录有误，已更正）；
@@ -374,7 +374,13 @@ transport 14 + `sim_firmware` 9、bt-debugd（含 golden/AC）若干。
    其它 → **`4 (State)`**，即越软限位是 `1` 而非 `1 Range`。
 7. **单轮 ±400 是上位机主动收紧的包络**（§5.5 末条）：固件 `0x32` 只受板级 ±1000 约束，±400 为
    有意的安全侧设计，不是机型能力上限；底盘侧已按固件常量收到 400。
-8. **`0x34` 的 `speed` 量纲随 `mode` 变 —— 已修**（`car` 发现，见 §5.6）。原先 Profile 只有一组
+8. **限值应由设备上报，而不是第二次硬编码 —— 下一步工作**（`car` 建议，本轮未做）：升降行程与
+   舵机有效行程都是固件参数（`CMD_PARAM`：`LIFT max`、`SERVO_MIN_DEG`、`SERVO_MAX_DEG`）。本轮
+   按 2026-12-02 的标定值把 Profile 更新为 **253 mm / [90,180]°**，但**同一类"快照会漂"的问题已经
+   发生过一次**（此前的 200 是上一轮口头值，标定后即失效）。正确做法：**连接后读一次参数**并
+   覆盖 Profile 的对应限幅，读不到再回退 Profile 值并告警 —— 这样标定变更不再需要改仓库文件。
+   实机联调在即，本轮不动连接流程（改动不可在无设备情况下验证），列为下一项。
+8b. **`0x34` 的 `speed` 量纲随 `mode` 变 —— 已修**（`car` 发现，见 §5.6）。原先 Profile 只有一组
    `speed_mmps` 被所有模式共用，mode 2（deg/s）会被套上 mm/s 的包络。
    **协议侧仍留一项修订建议**：`docs/protocol-v1.3.md` 的 `0x34` 行只写了字段序与 mode 语义，
    **未规定 `speed`（与 `value`）的单位**，故固件的"随 mode 变"不违反协议 —— 这属**将来的
