@@ -35,6 +35,13 @@ function ensureTelemetry() {
 onMounted(ensureTelemetry)
 
 const chartIds = computed(() => {
+  const m = cmdMotor.value
+  // The lift publishes its position on `0x12` (`lift_tgt_mm` / `lift_pos_mm`) even while `0x11`
+  // still reports motor 0, so a position run can be watched without waiting for 0x11 support.
+  if (m && m.kind === 'lift' && cmd.mode === 2) {
+    const lift = ['lift_tgt_mm', 'lift_pos_mm'].filter((id) => dev.channels.includes(id))
+    if (lift.length === 2) return lift
+  }
   const ids = ['target', 'measured'].filter((id) => dev.channels.includes(id))
   return ids.length ? ids : ['target', 'measured']
 })
