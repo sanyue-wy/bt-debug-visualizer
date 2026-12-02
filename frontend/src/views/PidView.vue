@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useDevice } from '../stores/device'
 import { uiMotorNum } from '../utils/ids'
 import GroupPanel from '../components/GroupPanel.vue'
@@ -23,6 +23,17 @@ const panels = computed(() => {
  * quantity (mm/s in speed mode, mm in position mode) — so two series are enough, and they match
  * whichever motor was commanded last.
  */
+/** The two channels this page needs: single-motor loop (0x11) and servo/lift position (0x12). */
+const PID_CHANNELS = [17, 18]
+/**
+ * Subscribe them on demand. The device only streams a channel while it is subscribed, so without
+ * this the chart stays empty until the operator happens to click 订阅 on the workbench page.
+ */
+function ensureTelemetry() {
+  if (dev.connected) void dev.subscribeTelemetry(PID_CHANNELS)
+}
+onMounted(ensureTelemetry)
+
 const chartIds = computed(() => {
   const ids = ['target', 'measured'].filter((id) => dev.channels.includes(id))
   return ids.length ? ids : ['target', 'measured']
@@ -53,6 +64,7 @@ const cmdOk = computed(() => {
 const cmdEnabled = computed(() => dev.capsAllow(0x32) && dev.connected && !cmdBusy.value)
 
 async function sendTarget() {
+  ensureTelemetry()
   const m = cmdMotor.value
   if (!m || !cmdOk.value || !cmdEnabled.value) return
   cmdBusy.value = true
