@@ -44,8 +44,13 @@ pub const MAX_SERVOS: u8 = 8;
 pub const ESTOP_RETRY_MS: u64 = 100;
 /// `0x31`: total transmissions, i.e. initial send + 4 re-sends.
 pub const ESTOP_MAX_ATTEMPTS: u8 = 5;
-/// v1.3 `CMD_PING` keepalive cadence when the car is idle (appendix A v1.3 §2).
-pub const PING_INTERVAL_IDLE_MS: u32 = 2000;
+/// v1.3 `CMD_PING` keepalive cadence when the car is idle (appendix A v1.3 §2 says 2000 ms).
+///
+/// Tightened to **1000 ms** against the firmware: `Example_Car` runs a 1500 ms command-gap
+/// watchdog that stops the car when no valid frame arrives. At 2000 ms the device stopped itself
+/// between commands (observed as `reason 0x07 通信超时保护停车` every ~1.5 s), and a motion command
+/// could be cut short. The cadence stays well above the 400 ms motion rate and below the watchdog.
+pub const PING_INTERVAL_IDLE_MS: u32 = 1000;
 /// v1.3 `CMD_PING` keepalive cadence while an action is moving (appendix A v1.3 §2).
 pub const PING_INTERVAL_MOTION_MS: u32 = 400;
 /// One `CMD_PING` round-trip budget; a missing pong only skips that RTT sample.

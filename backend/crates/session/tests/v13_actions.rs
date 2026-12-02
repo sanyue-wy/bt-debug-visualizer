@@ -194,7 +194,7 @@ async fn ping_is_dual_speed_and_independent_of_action_ack_timing() {
     let mut send = h.sender();
 
     // Idle cadence.
-    assert_eq!(h.session.ping_interval_ms(), 2000);
+    assert_eq!(h.session.ping_interval_ms(), 1000);
 
     // A due PING records a pure RTT on its own clock.
     let t0 = Instant::now();
@@ -203,11 +203,11 @@ async fn ping_is_dual_speed_and_independent_of_action_ack_timing() {
     assert!(rtt.is_some(), "armed + due PING goes out and is answered");
     let rtt = rtt.unwrap();
 
-    // Motion (mode != 0) switches to 400 ms; a stop returns to 2000 ms.
+    // Motion (mode != 0) switches to 400 ms; a stop returns to the idle 1000 ms.
     let moving = h.session.motor_ctrl(0, 1, 50.0, 0, &mut send).await.unwrap();
     assert_eq!(h.session.ping_interval_ms(), 400);
     let stopped = h.session.motor_ctrl(0, 0, 0.0, 0, &mut send).await.unwrap();
-    assert_eq!(h.session.ping_interval_ms(), 2000);
+    assert_eq!(h.session.ping_interval_ms(), 1000);
 
     // The action's ACK timer is its own: it is measured every time, while the keepalive RTT
     // rides alongside on a separate timer and is never folded into it.
@@ -217,7 +217,7 @@ async fn ping_is_dual_speed_and_independent_of_action_ack_timing() {
 
     // ESTOP (idempotent) returns the cadence to idle.
     let _ = h.session.estop(&mut send).await.unwrap();
-    assert_eq!(h.session.ping_interval_ms(), 2000);
+    assert_eq!(h.session.ping_interval_ms(), 1000);
 }
 
 #[tokio::test]
