@@ -360,6 +360,20 @@ async function liftRunAtSpeed() {
 /** `LIFT_ZERO` (u8): write 1 to take the current position as the coordinate origin. */
 const liftZeroSupported = computed(() => dev.params.some((p) => p.id === 'LIFT_ZERO'))
 
+/** `ESTOP_RESET` (u8): clear the latched estop/fault. Motion is refused (4 State) until then. */
+const estopResetSupported = computed(() => dev.params.some((p) => p.id === 'ESTOP_RESET'))
+const estopResetting = ref(false)
+
+async function clearEstopLatch() {
+  estopResetting.value = true
+  try {
+    await dev.writeParam('ESTOP_RESET', 1)
+    await dev.readParam('ESTOP_RESET', true)
+  } finally {
+    estopResetting.value = false
+  }
+}
+
 async function liftSetZero() {
   if (liftLock.value) return
   liftPending.value = true
@@ -612,6 +626,12 @@ onMounted(() => {
       <div class="body">
         <p v-if="noGyro" class="notice">无陀螺仪（未协商到 CAP_IMU_GYRO）：航向为编码器推算，转向随时间累积误差。</p>
         <p v-if="!chassisSupported" class="notice">未协商到底盘能力位（CAP_CHASSIS_DIFF / CAP_CHASSIS_MECANUM），底盘按钮不可用。</p>
+        <p v-if="estopResetSupported" class="notice">
+          急停/故障锁存中时，运动指令会回 <code>4 (State)</code>。先点「复位急停」再发指令。
+          <button class="btn" :disabled="estopResetting" @click="clearEstopLatch(); blurEv($event)">
+            {{ estopResetting ? '复位中…' : '复位急停' }}
+          </button>
+        </p>
         <div class="chassis-form">
           <label>直行距离 <input class="num" type="number" step="10" v-model.number="chassis.distance" /> {{ distUnit }}</label>
           <label>直行速度 <input class="num" type="number" step="10" v-model.number="chassis.lineSpeed" /> mm/s<template v-if="maxSpeed">（≤ {{ maxSpeed }}）</template></label>
