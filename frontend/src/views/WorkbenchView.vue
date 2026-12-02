@@ -209,7 +209,17 @@ const liftPosRange = computed(() => liftMotor.value?.limits.positionMm ?? null)
 const liftMode2 = computed(() => liftMotor.value?.modes.includes(2) ?? false)
 const liftSupported = computed(() => dev.capsAllow(0x32))
 
-const lift = reactive({ target: 100, timeoutMs: 4000 })
+const lift = reactive({ target: 100, speed: 5, timeoutMs: 4000 })
+/** Speed mode envelope (`0x32 mode = 1`, mm/s). */
+const liftSpeedRange = computed(() => liftMotor.value?.limits.speedMmps ?? null)
+/** Speed mode needs `mode = 1` declared — it is, once the firmware implements it. */
+const liftMode1 = computed(() => liftMotor.value?.modes.includes(1) ?? false)
+const liftCanRun = computed(() => !liftLock.value && liftMode1.value)
+const liftSpeedOk = computed(() => {
+  const r = liftSpeedRange.value
+  const v = lift.speed
+  return !!r && Number.isFinite(v) && v >= r.min && v <= r.max && v !== 0
+})
 const liftPending = ref(false)
 const liftLock = computed(() => !liftSupported.value || !dev.connected || liftPending.value)
 /** Sending a height needs a declared position mode *and* the capability bit. */
@@ -231,6 +241,22 @@ async function liftMove() {
   liftPending.value = true
   try {
     await dev.motorCtrl({ motorId: motor.id, mode: 2, target: lift.target, timeoutMs: lift.timeoutMs })
+  } finally {
+    liftPending.value = false
+  }
+}
+
+/**
+ * Run at a target **speed** (`0x32 mode = 1`, mm/s, signed) until stopped or the timeout ends.
+ * The device reports that motor on `0x11` from now on, so `target`/`measured` become live —
+ * this is the manual hook used to watch the loop close on the chart.
+ */
+async function liftRunAtSpeed() {
+  const motor = liftMotor.value
+  if (!motor || !liftCanRun.value || !liftSpeedOk.value) return
+  liftPending.value = true
+  try {
+    await dev.motorCtrl({ motorId: motor.id, mode: 1, target: lift.speed, timeoutMs: lift.timeoutMs })
   } finally {
     liftPending.value = false
   }
@@ -534,11 +560,19 @@ onMounted(() => {
               v-model.number="lift.target"
             /> mm<template v-if="liftPosRange">（{{ liftPosRange.min }}–{{ liftPosRange.max }}）</template>
           </label>
+          <label v-if="liftMode1">
+            目标速度
+            <input class="num" type="number" step="0.5" :min="liftSpeedRange?.min ?? 0" :max="liftSpeedRange?.max ?? 0"
+                   v-model.number="lift.speed" /> mm/s<template v-if="liftSpeedRange">（{{ liftSpeedRange.min }}–{{ liftSpeedRange.max }}）</template>
+          </label>
           <label>超时 <input class="num" type="number" min="0" step="500" v-model.number="lift.timeoutMs" /> ms</label>
         </div>
         <div class="chassis-btns">
           <button class="btn primary" :disabled="!liftCanMove || !liftTargetOk" @click="liftMove(); blurEv($event)">
             移动到 {{ lift.target }} mm
+          </button>
+          <button v-if="liftMode1" class="btn" :disabled="!liftCanRun || !liftSpeedOk" @click="liftRunAtSpeed(); blurEv($event)">
+            以 {{ lift.speed }} mm/s 运行
           </button>
           <button class="btn danger" :disabled="liftStopLock" @click="liftStop(); blurEv($event)">停止</button>
           <span v-if="liftPending" class="mini">发送中，等待应答…</span>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { useDevice } from '../stores/device'
+import { uiMotorNum } from '../utils/ids'
 import GroupPanel from '../components/GroupPanel.vue'
 import LiveChart from '../components/LiveChart.vue'
 import { itemsOf, matchGroups } from '../utils/params'
@@ -16,27 +17,63 @@ const panels = computed(() => {
     .map((g) => ({ group: g, items: itemsOf(dev.params, g) }))
 })
 
-const liveIds = computed(() => {
-  // Prefer the sealed motor channel (ch01: target/actual position+speed, output, PID error)
-  // when the device is reporting it; otherwise fall back to whatever arrives.
-  const motor = dev.telemetryMeta.find((c) => c.ch === 1)
-  if (motor) {
-    const ids = motor.series.map((s) => s.id)
-    if (motor.error) ids.push(motor.error.id)
-    const seen = ids.filter((id) => dev.channels.includes(id))
-    if (seen.length) return seen
-  }
-  const coil = dev.params.filter((p) => /POS|SPD|TGT/i.test(p.id)).map((p) => p.id)
-  const seen = coil.filter((id) => dev.channels.includes(id))
-  return seen.length ? seen : dev.channels
+/**
+ * Only what the operator is watching: the target and the measured value of the selected mode.
+ * `0x11` follows the last `0x32` command (firmware), and `target`/`measured` are always the same
+ * quantity (mm/s in speed mode, mm in position mode) — so two series are enough, and they match
+ * whichever motor was commanded last.
+ */
+const chartIds = computed(() => {
+  const ids = ['target', 'measured'].filter((id) => dev.channels.includes(id))
+  return ids.length ? ids : ['target', 'measured']
 })
 
-const readouts = computed(() =>
-  dev.params
-    .filter((p) => /_(KP|KI|KD)$/.test(p.id))
-    .slice(0, 6)
-    .map((p) => ({ id: p.id, name: p.displayName, value: dev.values[p.id] ?? p.default })),
-)
+/* ── manual target command (send a speed or a position, watch the loop on the chart) ─────── */
+
+const motors = computed(() => dev.profile?.motors ?? [])
+const liftId = computed(() => motors.value.find((m) => m.id === 4)?.id ?? motors.value[0]?.id ?? 0)
+const cmd = reactive({ motorId: 0, mode: 1, value: 5, timeoutMs: 4000 })
+const cmdBusy = ref(false)
+/** Two collapsible parameter lists: position loop and speed loop. */
+const collapsed = reactive<Record<string, boolean>>({})
+/** Keep the selection valid once the profile arrives. */
+const cmdMotor = computed(() => motors.value.find((m) => m.id === cmd.motorId) ?? motors.value[0] ?? null)
+if (cmd.motorId === 0) cmd.motorId = liftId.value
+const cmdRange = computed(() => {
+  const m = cmdMotor.value
+  if (!m) return null
+  return cmd.mode === 2 ? m.limits.positionMm : m.limits.speedMmps
+})
+const cmdOk = computed(() => {
+  const r = cmdRange.value
+  const v = cmd.value
+  return !!cmdMotor.value && cmdMotor.value.modes.includes(cmd.mode) && !!r &&
+    Number.isFinite(v) && v >= r.min && v <= r.max
+})
+const cmdEnabled = computed(() => dev.capsAllow(0x32) && dev.connected && !cmdBusy.value)
+
+async function sendTarget() {
+  const m = cmdMotor.value
+  if (!m || !cmdOk.value || !cmdEnabled.value) return
+  cmdBusy.value = true
+  try {
+    await dev.motorCtrl({ motorId: m.id, mode: cmd.mode, target: cmd.value, timeoutMs: cmd.timeoutMs })
+  } finally {
+    cmdBusy.value = false
+  }
+}
+
+async function sendStop() {
+  const m = cmdMotor.value
+  if (!m || !dev.capsAllow(0x32) || !dev.connected) return
+  cmdBusy.value = true
+  try {
+    await dev.motorCtrl({ motorId: m.id, mode: 0, target: 0, timeoutMs: 0 })
+  } finally {
+    cmdBusy.value = false
+  }
+}
+
 </script>
 
 <template>
@@ -44,28 +81,58 @@ const readouts = computed(() =>
     <header class="page-h">
       <div>
         <h1>电机 PID</h1>
-        <p>位置环 / 速度环在线调参：单项下发后回读校验；整组下发按参数表顺序逐项进行，遇错即停。</p>
-      </div>
-      <div class="gains">
-        <span v-for="r in readouts" :key="r.id" class="gain">
-          <span class="k">{{ r.name }}</span>
-          <span class="v mono">{{ r.value }}</span>
-        </span>
+        <p>选电机与模式 → 发目标 → 在上方曲线看目标/实测的跟随；六个环参数在左侧，可折叠。</p>
       </div>
     </header>
 
-    <LiveChart title="调试曲线" :ids="liveIds" :height="280" />
+    <div class="pid-layout">
+      <!-- 左侧：两个可折叠的参数列表（位置环 / 速度环） -->
+      <aside class="rail">
+        <section v-for="p in panels" :key="p.group" class="rail-sec">
+          <button class="rail-h" @click="collapsed[p.group] = !collapsed[p.group]">
+            <span>{{ p.group }}</span>
+            <span class="mono">{{ collapsed[p.group] ? '▸' : '▾' }}</span>
+          </button>
+          <div v-show="!collapsed[p.group]" class="rail-body">
+            <GroupPanel :title="p.group" :group="p.group" :items="p.items" :note="`共 ${p.items.length} 项`" />
+          </div>
+        </section>
+        <p v-if="!panels.length" class="empty">参数表里没有位置环/速度环分组。</p>
+      </aside>
 
-    <div class="grid">
-      <GroupPanel
-        v-for="p in panels"
-        :key="p.group"
-        :title="p.group"
-        :group="p.group"
-        :items="p.items"
-        :note="`共 ${p.items.length} 项，组内下发成功后版本号 +1`"
-      />
-      <p v-if="!panels.length" class="empty">参数表里没有位置环/速度环分组。</p>
+      <!-- 右侧：目标指令 + 跟随曲线 -->
+      <main class="main">
+        <section class="cmdbar">
+          <label>电机
+            <select v-model.number="cmd.motorId" class="mono">
+              <option v-for="m in motors" :key="m.id" :value="m.id">
+                {{ uiMotorNum(m.id) }} · {{ m.name || m.kind }}（线缆 {{ m.id }}）
+              </option>
+            </select>
+          </label>
+          <label>模式
+            <select v-model.number="cmd.mode">
+              <option :value="1" :disabled="cmdMotor ? !cmdMotor.modes.includes(1) : false">速度 (mm/s)</option>
+              <option :value="2" :disabled="cmdMotor ? !cmdMotor.modes.includes(2) : false">位置 (mm)</option>
+            </select>
+          </label>
+          <label>目标
+            <input class="num" type="number" step="0.5" v-model.number="cmd.value" />
+            <template v-if="cmdRange">（{{ cmdRange.min }}–{{ cmdRange.max }}）</template>
+          </label>
+          <label>超时 <input class="num" type="number" min="0" step="500" v-model.number="cmd.timeoutMs" /> ms</label>
+          <button class="btn" :disabled="!cmdOk || !cmdEnabled" @click="sendTarget()">发送目标</button>
+          <button class="btn danger" :disabled="!cmdEnabled" @click="sendStop()">停止</button>
+          <span v-if="cmdBusy" class="mini">发送中…</span>
+        </section>
+
+        <LiveChart
+          :title="`${cmd.mode === 2 ? '位置' : '速度'}跟随 · 电机 ${cmdMotor ? uiMotorNum(cmdMotor.id) : '—'}`"
+          :ids="chartIds"
+          :max="2"
+          :height="360"
+        />
+      </main>
     </div>
   </div>
 </template>
@@ -79,7 +146,17 @@ h1 { margin: 0; font-size: 20px; font-weight: 650; }
 .gain { display: flex; flex-direction: column; gap: 1px; padding: 6px 11px; border-radius: 9px; border: 1px solid var(--bd); background: var(--panel); min-width: 78px; }
 .gain .k { font-size: 10.5px; color: var(--tx3); }
 .gain .v { font-size: 14px; color: var(--tx); }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; align-items: start; }
+.pid-layout { display: flex; gap: 16px; align-items: flex-start; }
+.rail { flex: 0 0 430px; display: flex; flex-direction: column; gap: 12px; }
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.rail-sec { border: 1px solid var(--bd); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
+.rail-h { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 9px 12px; background: var(--panel2); border: 0; border-bottom: 1px solid var(--bd); font-size: 12.5px; font-weight: 650; color: var(--tx); cursor: pointer; }
+.rail-body { padding: 2px; }
+@media (max-width: 1200px) { .pid-layout { flex-direction: column; } .rail { flex: 1 1 auto; width: 100%; } }
 .mono { font-family: var(--mono); }
+.cmdbar { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; padding: 10px 14px; border: 1px solid var(--bd); border-radius: var(--radius); background: var(--panel2); }
+.cmdbar label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--tx2); }
+.cmdbar .num { width: 84px; }
+.mini { font-size: 11px; color: var(--tx3); }
 .empty { color: var(--tx3); font-size: 13px; }
 </style>
