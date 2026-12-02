@@ -31,7 +31,7 @@ use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use device::DeviceState;
-use errors::{ErrorDef, INJECTION_REJECTED, TOKEN_INVALID, lookup};
+use errors::{ErrorDef, DEVICE_BUSY, INJECTION_REJECTED, TOKEN_INVALID, lookup};
 use futures_util::{SinkExt, StreamExt};
 use pdef::ModelTable;
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,10 @@ pub struct AppState {
     pub link: Mutex<Option<LinkSpec>>,
     /// Serialises reconnect attempts.
     pub reconnect: tokio::sync::Mutex<()>,
+    /// Serialises `connect_link` itself. A BLE scan takes seconds and two concurrent scans
+    /// compete for the same adapter (each can then fail); repeated clicks used to start one
+    /// scan each, so a duplicate request is now refused instead of queued.
+    pub connect_gate: tokio::sync::Mutex<()>,
     /// In-memory debug ring (never written to persistent files automatically, AC-29).
     pub debug: DebugBuffer,
     /// Simulated-firmware options (`--sim …`, `docs/hw-validation.md`).
@@ -182,6 +186,7 @@ impl AppState {
             perf,
             link: Mutex::new(None),
             reconnect: tokio::sync::Mutex::new(()),
+            connect_gate: tokio::sync::Mutex::new(()),
             debug,
             sim,
             maps,
@@ -215,6 +220,17 @@ impl AppState {
 
     /// Open a link and run HELLO. Stores the selection for the watchdog.
     pub async fn connect_link(self: &Arc<Self>, spec: LinkSpec) -> Result<(), (u16, String)> {
+        // One attempt at a time (see `connect_gate`): refuse a duplicate rather than queue it, so
+        // a double-click cannot multiply a multi-second BLE scan into several competing ones.
+        let _serial = match self.connect_gate.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err((
+                    DEVICE_BUSY,
+                    "正在连接中，请稍候（上一次连接尚未结束）".to_string(),
+                ))
+            }
+        };
         *self.link.lock().unwrap() = Some(spec.clone());
         let transport: Box<dyn BluetoothTransport> = match &spec {
             LinkSpec::Sim => Box::new(transport::SimTransport::new(host::sim_config(&self.table, &self.sim))),

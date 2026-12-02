@@ -29,6 +29,14 @@ impl DeviceRuntime {
         mut transport: Box<dyn BluetoothTransport>,
         tx: UnboundedSender<PipelineCmd>,
     ) -> Result<(), TransportError> {
+        // Tear down any live link first. Dropping a transport does not disconnect it: on a
+        // single-connection BLE module (BT24) the peer still believes it is connected, so it
+        // stops advertising and every later scan times out — the daemon then looks unable to
+        // "find" a module that is physically fine. Concurrent connect attempts used to stack
+        // exactly this way.
+        if let Some(mut old) = self.transport.take() {
+            old.disconnect();
+        }
         let data_tx = tx.clone();
         transport.on_data(Box::new(move |chunk| {
             let _ = data_tx.send(PipelineCmd::Bytes(chunk.to_vec()));
