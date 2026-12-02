@@ -274,28 +274,21 @@ async fn telemetry_window_is_bounded_and_ordered() {
 /// Contract §4 铁律 5: the magnitude limiter is **fail-closed**. An actuator or `mode` the
 /// negotiated profile does not declare is refused before anything reaches the wire — never
 /// passed through with the raw value, which is what an unknown model would otherwise allow.
-/// The shipped `Example_Car` profile against the firmware clamp truth table: the lift accepts only
-/// stop (0) and position (2) — modes 1/3 are answered `2 (Unsupported)`. Since `MotionTuner`
-/// identifies with `0x32 mode = 1`, the lift run has to be refused up front, before the mechanism
-/// is commanded, rather than aborting on its first command mid-run (which is what actually happens
-/// on hardware, and is why the profile must not declare mode 1 for the lift either).
+/// The shipped `Example_Car` profile against the current firmware: the lift declares the **speed**
+/// mode (`0x32 mode = 1`), which is exactly what `MotionTuner` identifies with — so the lift tune
+/// is allowed to start. (It used to be refused here because the firmware answered `mode = 1` with
+/// `2 Unsupported`; that limitation is gone, and the profile now matches the firmware again.)
 #[test]
-fn shipped_profile_lift_is_position_only_and_its_tune_is_refused_up_front() {
+fn shipped_profile_lift_declares_the_speed_mode_its_tuning_needs() {
     let p = profile();
     let lift = p.motor(4).expect("Example_Car declares motor 4 (升降)");
-    assert_eq!(lift.modes, vec![0u8, 2], "固件对升降只接受 0(停)/2(位置)");
-    assert!(!lift.modes.contains(&protocol::MOTOR_MODE_SPEED));
+    assert_eq!(lift.modes, vec![0u8, 1, 2], "升降接受 停/速度/位置");
+    assert!(lift.modes.contains(&protocol::MOTOR_MODE_SPEED));
 
     let confirm = TuneConfirm { wheels_off_ground: false, homed: true, start_mid_travel: true };
-    let err = match MotionTuner::new(&p, confirm) {
-        Ok(_) => panic!("升降整定必须前置拒绝，而不是中途中止"),
-        Err(err) => err,
-    };
-    assert_eq!(err.code, errors::ILLEGAL_VALUE);
     assert!(
-        err.message.contains("mode=1"),
-        "拒绝理由必须点明识别模式不可用：{}",
-        err.message
+        MotionTuner::new(&p, confirm).is_ok(),
+        "升降整定应当可以启动（固件已实现 mode=1）"
     );
 }
 

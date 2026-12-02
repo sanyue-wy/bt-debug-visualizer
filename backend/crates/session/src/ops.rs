@@ -97,6 +97,20 @@ impl Keepalive {
         self.motion = active;
     }
 
+    /// Switch cadence and, when *entering* motion, re-arm the schedule with the motion period.
+    ///
+    /// The pending deadline was computed with the idle 2000 ms period, which is longer than the
+    /// firmware's 1500 ms command-gap watchdog: a motion burst shorter than 2 s would be stopped
+    /// by the device before the first keepalive PING ever goes out (observed as
+    /// `reason 0x07 通信超时保护停车` during autotune steps).
+    pub fn set_motion_at(&mut self, active: bool, now: Instant) {
+        let entering = active && !self.motion;
+        self.motion = active;
+        if entering {
+            self.next_due = Some(now + Duration::from_millis(self.interval_ms() as u64));
+        }
+    }
+
     /// Arm/restart the schedule one interval ahead of `now`.
     pub fn schedule_after(&mut self, now: Instant) {
         self.next_due = Some(now + Duration::from_millis(self.interval_ms() as u64));
@@ -1287,7 +1301,7 @@ impl Session {
 
     /// A successful motion action arms the 400 ms PING cadence; a stop/estop returns to 2000 ms.
     fn note_motion(&mut self, active: bool) {
-        self.keepalive.set_motion(active);
+        self.keepalive.set_motion_at(active, Instant::now());
     }
 
     /// `CMD_ESTOP (0x31)`: idempotent safety stop.

@@ -87,6 +87,8 @@ pub enum AutotuneOp {
 /// telemetry and action results, then executes the [`TuneCommand`]s it hands back.
 struct AutoRun {
     run_id: u32,
+    /// Raw telemetry frames forwarded to the tuner so far (diagnostic log, first few only).
+    samples_seen: u32,
     tuner: MotionTuner,
     /// Commands produced by the last input, drained by [`Actor::pump_autotune`]. The rollback
     /// baseline lives inside the tuner (`set_baseline`), so this struct only carries the queue.
@@ -506,7 +508,7 @@ impl Actor {
                     start_mid_travel = confirm.start_mid_travel,
                     "autotune started"
                 );
-                self.autotune = Some(AutoRun { run_id: self.autotune_seq, tuner, pending: Vec::new() });
+                self.autotune = Some(AutoRun { run_id: self.autotune_seq, samples_seen: 0, tuner, pending: Vec::new() });
                 Ok(json!({ "runId": self.autotune_seq, "actuator": actuator }))
             }
             AutotuneOp::Status => {
@@ -868,6 +870,16 @@ impl Actor {
                         // next tick (this handler is synchronous by design — one device request is
                         // in flight at a time, and the tuner must not re-enter it).
                         if let Some(run) = self.autotune.as_mut() {
+                            if run.samples_seen < 6 {
+                                run.samples_seen += 1;
+                                tracing::info!(
+                                    target: "audit",
+                                    ch = t.ch,
+                                    ts = t.ts_ms,
+                                    vals = ?t.values,
+                                    "autotune sample"
+                                );
+                            }
                             let cmds = run.tuner.on_telemetry(t.ch, t.ts_ms, &t.values);
                             run.pending.extend(cmds);
                         }
@@ -1500,7 +1512,12 @@ pub fn spawn(
                     // dual-speed keepalive PING, whose cadence is independent of action ACKs.
                     if actor.autotune.is_some() {
                         if let Some(run) = actor.autotune.as_mut() {
-                            let cmds = run.tuner.on_tick(now_ms());
+                            // The tuner's clock must match the samples it is fed: telemetry carries the device's
+                            // 32-bit uptime millis, not the host's epoch millis. Using `now_ms()`
+                            // here made every sample look older than the step start, so the fit
+                            // never saw a response ("样本不足"). `telemetry_tick` is that same
+                            // device clock, unwrapped.
+                            let cmds = run.tuner.on_tick(actor.telemetry_tick);
                             run.pending.extend(cmds);
                         }
                         actor.pump_autotune().await;

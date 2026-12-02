@@ -6,7 +6,7 @@ use protocol::{
     CMD_HELLO, CMD_LIST, CMD_PSET_VERSION, CMD_REPORT_RATE, CMD_SERVO_CTRL, CMD_SET, CMD_ZERO_CALIB,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 fn table() -> ModelTable {
@@ -726,4 +726,19 @@ async fn servo_batch_rejects_bad_index_and_range_before_sending() {
     let err = h.session.write_servos(&[(1, 300.0)], &mut send, &mut read).await.unwrap_err();
     assert_eq!(err.code, errors::DOWNSTREAM_OUT_OF_RANGE, "{err}");
     assert_eq!(store.lock().unwrap()["SERVO1_ANGLE"], 90.0, "nothing was sent");
+}
+
+/// A motion burst shorter than the idle keepalive period must still feed the firmware's
+/// 1500 ms command-gap watchdog: entering motion re-arms the schedule with the 400 ms period.
+#[test]
+fn entering_motion_rearms_the_keepalive() {
+    let mut k = Keepalive::new();
+    let t0 = Instant::now();
+    k.schedule_after(t0); // idle: next PING due 2000 ms later
+    assert!(!k.is_due(t0 + Duration::from_millis(900)));
+    k.set_motion_at(true, t0 + Duration::from_millis(500));
+    assert!(
+        k.is_due(t0 + Duration::from_millis(1000)),
+        "motion cadence re-arms to 400 ms, well inside the device watchdog"
+    );
 }
