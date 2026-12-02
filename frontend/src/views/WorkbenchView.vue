@@ -184,15 +184,110 @@ const chassisModeEnabled = (mode: number) => {
 async function chassisMove(mode: number) {
   if (chassisLock.value || !chassisModeEnabled(mode)) return
   chassisPending.value = true
+  const step = {
+    mode,
+    value: chassisValueFor(mode),
+    speed: chassisSpeedFor(mode),
+    timeoutMs: chassis.timeoutMs,
+  }
   try {
-    await dev.chassisMove({
-      mode,
-      value: chassisValueFor(mode),
-      speed: chassisSpeedFor(mode),
-      timeoutMs: chassis.timeoutMs,
-    })
+    const out = await dev.chassisMove(step)
+    // Only a step the device accepted is worth replaying.
+    if (recording.value && out && out.ok) steps.value.push({ ...step })
   } finally {
     chassisPending.value = false
+  }
+}
+
+/* ── motion record / replay (0x34 steps + 0x10 odometry) ───────────────────────────────── */
+
+/** One recorded `0x34`; the odometry at record time is kept for the operator's reference. */
+interface MotionStep {
+  mode: number
+  value: number
+  speed: number
+  timeoutMs: number
+}
+const recording = ref(false)
+const steps = ref<MotionStep[]>([])
+const playing = ref(false)
+const playIndex = ref(-1)
+
+/** Latest numeric sample of a series (null when nothing has arrived yet). */
+function numOf(id: string): number | null {
+  const s = dev.series[id]
+  return s && s.v.length ? s.v[s.v.length - 1] : null
+}
+const odom = computed(() => ({
+  x: numOf('odom_x_mm'),
+  y: numOf('odom_y_mm'),
+  yaw: numOf('yaw_deg'),
+}))
+
+/** XY trace from the 0x10 odometry series, scaled into a 320×220 view box. */
+const trace = computed(() => {
+  const xs = dev.series['odom_x_mm']?.v ?? []
+  const ys = dev.series['odom_y_mm']?.v ?? []
+  const n = Math.min(xs.length, ys.length)
+  if (n < 2) return { points: '', cur: null as null | { x: number; y: number }, span: 0 }
+  const start = Math.max(0, n - 800)
+  const px: number[] = []
+  const py: number[] = []
+  for (let i = start; i < n; i++) { px.push(xs[i]); py.push(ys[i]) }
+  const minX = Math.min(...px), maxX = Math.max(...px)
+  const minY = Math.min(...py), maxY = Math.max(...py)
+  const span = Math.max(maxX - minX, maxY - minY, 10)
+  const sx = (v: number) => 10 + ((v - minX) / span) * 300
+  const sy = (v: number) => 210 - ((v - minY) / span) * 200
+  const points = px.map((x, i) => `${sx(x).toFixed(1)},${sy(py[i]).toFixed(1)}`).join(' ')
+  const last = { x: sx(px[px.length - 1]), y: sy(py[py.length - 1]) }
+  return { points, cur: last, span }
+})
+
+const modeName = (mode: number) => (mode === 0 ? '停止' : mode === 1 ? '前后' : mode === 2 ? '原地转' : '横移')
+
+/** Wait until the chassis stops moving (odometry stable) or the step's own ceiling elapses. */
+async function waitSettled(maxMs: number) {
+  const t0 = performance.now()
+  let last: { x: number | null; y: number | null; yaw: number | null } | null = null
+  let lastChange = performance.now()
+  while (performance.now() - t0 < maxMs) {
+    await new Promise((r) => setTimeout(r, 100))
+    const cur = { x: numOf('odom_x_mm'), y: numOf('odom_y_mm'), yaw: numOf('yaw_deg') }
+    if (cur.x == null || cur.y == null) continue
+    if (
+      last && last.x != null && last.y != null &&
+      Math.abs(cur.x - last.x) < 0.5 &&
+      Math.abs(cur.y - last.y) < 0.5 &&
+      Math.abs((cur.yaw ?? 0) - (last.yaw ?? 0)) < 0.5
+    ) {
+      if (performance.now() - lastChange > 400) return
+    } else {
+      lastChange = performance.now()
+    }
+    last = cur
+  }
+}
+
+function clearSteps() {
+  steps.value = []
+}
+
+async function playSteps() {
+  if (playing.value || !steps.value.length) return
+  playing.value = true
+  try {
+    for (let i = 0; i < steps.value.length; i++) {
+      playIndex.value = i
+      const st = steps.value[i]
+      const out = await dev.chassisMove({ ...st })
+      if (!out || !out.ok) break
+      // Not a blind sleep: the next step waits for the odometry to stop changing.
+      await waitSettled(Math.max(4000, st.timeoutMs + 3000))
+    }
+  } finally {
+    playing.value = false
+    playIndex.value = -1
   }
 }
 
@@ -524,6 +619,43 @@ onMounted(() => {
       </div>
     </section>
 
+    <!-- Motion record / replay (0x34 + 0x10 odometry) -->
+    <section class="panel">
+      <header class="ph">
+        <h3>运动录制 / 回放</h3>
+        <span class="mini">每次成功的整车指令记一步；回放按顺序重发，用里程计判断到位（不盲等时间）</span>
+      </header>
+      <div class="body">
+        <div class="chassis-btns">
+          <label class="chk"><input type="checkbox" v-model="recording" /> 录制</label>
+          <button class="btn primary" :disabled="playing || !steps.length || chassisLock" @click="playSteps(); blurEv($event)">
+            {{ playing ? `回放中 ${playIndex + 1}/${steps.length}` : `回放 ${steps.length} 步` }}
+          </button>
+          <button class="btn" :disabled="playing || !steps.length" @click="clearSteps(); blurEv($event)">清空</button>
+          <span class="mini">
+            里程计 x {{ odom.x != null ? odom.x.toFixed(1) : '—' }} ·
+            y {{ odom.y != null ? odom.y.toFixed(1) : '—' }} ·
+            yaw {{ odom.yaw != null ? odom.yaw.toFixed(1) : '—' }}
+          </span>
+        </div>
+        <ol v-if="steps.length" class="steps">
+          <li v-for="(s, i) in steps" :key="i" :class="{ on: i === playIndex }">
+            <span class="mono">{{ i + 1 }}.</span>
+            {{ modeName(s.mode) }}
+            <span class="mono">{{ s.value.toFixed(0) }}{{ s.mode === 2 ? '°' : 'mm' }}</span>
+            @ <span class="mono">{{ s.speed }}</span> {{ s.mode === 2 ? 'deg/s' : 'mm/s' }}
+            <button class="mini-btn" :disabled="playing" @click="steps.splice(i, 1)">✕</button>
+          </li>
+        </ol>
+        <p v-else class="mini">还没有录制。勾上「录制」，再到「整车」里点一次动作就会记一步。</p>
+        <svg v-if="trace.points" viewBox="0 0 320 220" class="trace">
+          <polyline :points="trace.points" fill="none" stroke="currentColor" stroke-width="1.5" />
+          <circle v-if="trace.cur" :cx="trace.cur.x" :cy="trace.cur.y" r="3" fill="currentColor" />
+        </svg>
+        <p v-else class="mini">还没有里程计轨迹（需订阅 0x10 通道）。</p>
+      </div>
+    </section>
+
     <!-- Lift manual control (0x32) -->
     <section class="panel">
       <header class="ph">
@@ -709,6 +841,10 @@ onMounted(() => {
 .chassis-form { display: flex; gap: 14px; flex-wrap: wrap; }
 .chassis-form label, .row label, .at-controls { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--tx2); }
 .chassis-btns { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.steps { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.steps li.on { color: var(--acc, #2aa7b8); font-weight: 650; }
+.mini-btn { border: 0; background: transparent; color: var(--tx3); cursor: pointer; font-size: 11px; }
+.trace { width: 100%; max-width: 420px; height: auto; color: var(--acc, #2aa7b8); border: 1px solid var(--bd); border-radius: 9px; background: var(--panel2); }
 .num { width: 96px; padding: 5px 8px; border: 1px solid var(--bd2); border-radius: 7px; background: var(--panel); color: var(--tx); font-family: var(--mono); }
 .btn { padding: 6px 14px; border-radius: 8px; border: 1px solid var(--bd2); background: var(--panel); color: var(--tx2); cursor: pointer; font-size: 13px; }
 .btn:hover:not(:disabled) { border-color: var(--ac); color: var(--ac-tx); }
