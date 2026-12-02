@@ -357,6 +357,21 @@ async function liftRunAtSpeed() {
   }
 }
 
+/** `LIFT_ZERO` (u8): write 1 to take the current position as the coordinate origin. */
+const liftZeroSupported = computed(() => dev.params.some((p) => p.id === 'LIFT_ZERO'))
+
+async function liftSetZero() {
+  if (liftLock.value) return
+  liftPending.value = true
+  try {
+    await dev.writeParam('LIFT_ZERO', 1)
+    // The firmware clears it back to 0 after applying; read it once to confirm.
+    await dev.readParam('LIFT_ZERO', true)
+  } finally {
+    liftPending.value = false
+  }
+}
+
 async function liftStop() {
   const motor = liftMotor.value
   if (!motor || liftStopLock.value) return
@@ -706,9 +721,15 @@ onMounted(() => {
           <button v-if="liftMode1" class="btn" :disabled="!liftCanRun || !liftSpeedOk" @click="liftRunAtSpeed(); blurEv($event)">
             以 {{ lift.speed }} mm/s 运行
           </button>
+          <button v-if="liftZeroSupported" class="btn" :disabled="liftLock" @click="liftSetZero(); blurEv($event)">
+            设当前为零点
+          </button>
           <button class="btn danger" :disabled="liftStopLock" @click="liftStop(); blurEv($event)">停止</button>
           <span v-if="liftPending" class="mini">发送中，等待应答…</span>
         </div>
+        <p v-if="liftZeroSupported" class="mini">
+          对零流程：先把平台放到机械最低 → 点「设当前为零点」（写 <code>LIFT_ZERO=1</code>，只重设坐标原点、不驱动电机）→ 之后所有高度都相对这个点。
+        </p>
         <p class="mini">
           升降只接受 停(0) / 位置(2)：mode 1/3 固件回 <code>2 Unsupported</code>，故面板不提供。
           超时填 0 = 固件自动估算（不是"不限时"）。位置超出区间时上位机会钳位；固件对 &gt; 行程上限

@@ -1441,11 +1441,30 @@ pub fn spawn(
                 // here: `Session` consults `caps_allow` at the single send point (rule 1).
                 HostCmd::Estop { source, reply } => {
                     // Contract §4 rule 3: the stop must not sit behind commands that have not
-                    // started. Everything already queued is pulled out and run *after* it, in its
-                    // original order. The one command that can still be ahead is the request in
-                    // flight, bounded by `profile.action_timeout_ms`.
+                    // started. Queued **motion** commands are *discarded*, not replayed: replaying
+                    // them would start the car again right after the operator asked it to stop.
+                    // Each dropped caller gets an explicit rejection so no UI request is left
+                    // waiting; read-only requests are kept in order and run after the stop.
+                    fn keep(cmd: HostCmd, out: &mut std::collections::VecDeque<HostCmd>) {
+                        match cmd {
+                            HostCmd::MotorCtrl { reply, .. }
+                            | HostCmd::ServoCtrl { reply, .. }
+                            | HostCmd::ChassisMove { reply, .. } => {
+                                let _ = reply.send(Err(OpsError::new(
+                                    errors::DEVICE_BUSY,
+                                    "急停已执行：排队中的运动指令被丢弃".to_string(),
+                                )));
+                            }
+                            other => out.push_back(other),
+                        }
+                    }
+                    let mut kept = std::collections::VecDeque::new();
+                    while let Some(c) = deferred.pop_front() {
+                        keep(c, &mut kept);
+                    }
+                    deferred = kept;
                     while let Ok(next) = rx.try_recv() {
-                        deferred.push_back(next);
+                        keep(next, &mut deferred);
                     }
                     let mut es = actor.estop_sender();
                     let result = actor.session.estop(&mut es).await;
