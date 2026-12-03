@@ -44,6 +44,9 @@ export interface Hello {
   /** v1.3 HELLO tail (`0x0103+`); absent on v1.2 or a malformed tail. */
   caps?: number
   deviceModel?: string
+  /** Present in the `status` snapshot: negotiated fallback flag (authoritative). */
+  capsFallback?: boolean
+  capsWarning?: string | null
 }
 
 /* ── v1.3 capability bits (appendix A §1) ────────────────────────────────────────────────

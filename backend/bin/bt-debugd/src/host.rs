@@ -984,14 +984,17 @@ impl Actor {
     }
 }
 
-/// The six `CMD_STATE` reason codes that mean "the device stopped itself" (contract §3): a host
-/// estop, a link watchdog, the local PB12 button, encoder feedback loss, a lift stall, and the
-/// lift soft limit. Any of them raises the frontend estop bar with `source = "device"`.
+/// `CMD_STATE` reason codes that mean a **latched** stop: an explicit estop (host `0x31` or the
+/// local PB12 button) or a fault (`0x10..0x12`). Any of them raises the frontend estop bar with
+/// `source = "device"`, because motion stays refused until `ESTOP_RESET = 1`.
+///
+/// `0x07` (link watchdog / motion timeout) is deliberately **not** here: the current firmware
+/// treats it as a soft stop — the device goes `IDLE` without latching anything, so it must not be
+/// shown as an estop that needs a reset. The state/reason banner still reports it.
 fn is_estop_reason(reason: u8) -> bool {
     matches!(
         reason,
         protocol::REASON_HOST_ESTOP
-            | protocol::REASON_LINK_WATCHDOG
             | protocol::REASON_LOCAL_ESTOP
             | protocol::REASON_NO_ENCODER_FB
             | protocol::REASON_LIFT_STALL
@@ -1708,7 +1711,27 @@ pub fn perf_path(config_dir: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::unwrap_tick;
+    use super::{is_estop_reason, unwrap_tick};
+    use protocol::{
+        REASON_HOST_ESTOP, REASON_LIFT_SOFT_LIMIT, REASON_LIFT_STALL, REASON_LINK_WATCHDOG,
+        REASON_LOCAL_ESTOP, REASON_NO_ENCODER_FB,
+    };
+
+    /// Soft timeouts must not look like a latched estop: `0x07` leaves the device `IDLE` and
+    /// needs no `ESTOP_RESET`, while explicit estops and the `0x10..0x12` faults stay latched.
+    #[test]
+    fn soft_watchdog_is_not_an_estop_but_faults_are() {
+        assert!(!is_estop_reason(REASON_LINK_WATCHDOG));
+        for reason in [
+            REASON_HOST_ESTOP,
+            REASON_LOCAL_ESTOP,
+            REASON_NO_ENCODER_FB,
+            REASON_LIFT_STALL,
+            REASON_LIFT_SOFT_LIMIT,
+        ] {
+            assert!(is_estop_reason(reason), "0x{reason:02X} must raise the estop bar");
+        }
+    }
 
     #[test]
     fn telemetry_timestamp_wraps_into_a_monotonic_timeline() {

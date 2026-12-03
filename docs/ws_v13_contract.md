@@ -48,7 +48,7 @@
 | `estop` | `{}` | `ActionView`（`cmd = 49`） | **幂等安全指令**：插队发送、清空排队中的运动帧、`100 ms` 未应答重发，最多 5 次；即使全程无应答也返回 `ok: true`、`unconfirmed: true`（`session` 层对无应答返回 `ok = false` + `unconfirmed = true`，**由宿主/WS 层对 ESTOP 特判渲染**——UI 语义是「已发出」，不是「已确认」）。T2 |
 | `motor.ctrl` | `{motorId, mode, target, timeoutMs}` | `ActionView` | `0x32`；`mode` 0 停 / 1 速度(**mm/s**) / 2 位置(**mm**) / 3 开环(**%**) —— `target` 的量纲随 mode 变，限幅取该电机 `limits` 的对应行，未声明的模式即拒绝（`2002`）；**升降（motor 4）只接受 `0/2`**（`1/3` 固件回 `2 Unsupported`；注意冻结协议 §3 原文声明 `0/1/2/3`，本行按**固件实际行为**，偏差在固件侧、待裁定，见附录「上位机对表备注」）；**升降位置是"相对上电零点的行程"**（固件 `LIFT_ZERO_AT_POWERUP=1`：上电即零点，且**该配置下任何路径都不回零** —— `App_BeginHoming` 被 `#if` 编译掉；`Lift_GetHomingState()` 恒为 DONE、无分辨力）。故 UI 必须要求"**上电前把平台放到机械最低位置**"，位置值不可当机械绝对高度。**`timeoutMs = 0` 不是"不限时"**，固件按 `(|target|/|speed|)*2 + 2 s` **自动估算**（上限 60 s；速度 ≤ 0 时兜底 15 s）。UI 不得把"不限时"映射成 0。非幂等。T2 |
 | `servo.ctrl` | `{servoId, angleDeg, durationMs}` | `ActionView`（含 `clampedDeg`） | `0x33`；前端必须采用 `clampedDeg`（固件安全钳位后的值），滑块用 30–50 ms Latest-Wins。非幂等。T2 |
-| `chassis.move` | `{mode, value, speed, timeoutMs}` | `ActionView` | `0x34`；`mode` 0 停 / 1 前后(mm) / 2 原地转(deg) / 3 横移（差速底盘回 `1`）。**`value` 与 `speed` 的量纲随 mode 变**：mode 1/3 是 mm 与 mm/s，mode 2 是 deg 与 deg/s —— 两者分别由 `chassis.speed_mmps` 与 `chassis.rotate_speed_dps` 限幅，未声明该模式的区间即拒绝（`2002`），绝不把 mm/s 的包络套到 deg/s 字段上。**运动模式的 `value = 0` 亦本地拒绝**（固件对 `MoveStraight`/`Turn` 的 0 目标回 `1 Range`；"不动"请用 `mode 0`）。非幂等。T2 |
+| `chassis.move` | `{mode, value, speed, timeoutMs}` | `ActionView` | `0x34`；`mode` 0 停 / 1 前后(mm) / 2 原地转(deg) / 3 横移（差速底盘回 `1`）。**`value` 与 `speed` 的量纲随 mode 变**：mode 1/3 是 mm 与 mm/s，mode 2 是 deg 与 deg/s —— 两者分别由 `chassis.speed_mmps` 与 `chassis.rotate_speed_dps` 限幅，未声明该模式的区间即拒绝（`2002`），绝不把 mm/s 的包络套到 deg/s 字段上。**运动模式的 `value = 0` 亦本地拒绝**（固件对 `MoveStraight`/`Turn` 的 0 目标回 `1 Range`；"不动"请用 `mode 0`）。**`timeoutMs = 0` 是合法值**：表示不设端口 deadline（由运动层默认 `15 s` 兜底），不是"无动作"，也不是"不限时"；主机不得据此拒绝或跳过该动作。非幂等。T2 |
 | `telemetry.subscribe` | `{channels: number[], reportHz?: number}` | `{channels, reportHz, epoch}` | 订阅 `0x41` 通道；`reportHz` 走既有 `CMD_REPORT_RATE (0x20)`，不新增参数。T2 |
 | `profile.get` | `{}` | `ProfileView` | 当前生效 Profile（未匹配到文件时为 `generic_v1_2`）。T1 产出数据，Wave 3 路由 |
 | `autotune.start` | `{actuator, motorId, confirm: {wheelsOffGround?, homed?, startMidTravel?}}` | `{runId}` | 执行器安全前置条件不满足时**拒绝**（`2007`）。T3 |
@@ -77,7 +77,7 @@
 | :--- | :--- | :--- |
 | `action` | `ActionView` | 任何 `0x31..0x34` 的最终结果（含前端未直接发起的 ESTOP） |
 | `latency` | `{cmd, pingRttMs, sentToAckMs, ackToMotionMs, sentToMotionMs}` | 顶栏三段延迟 + 纯 PING RTT 的实时刷新 |
-| `estop` | `{source: "host" \| "device", reason: number, reasonLabel: string}` | `source = "device"` 时由 `CMD_STATE` 的 `reason 0x02/0x07/0x08/0x10/0x11/0x12` 推送派生；前端必须弹红条并高亮急停 |
+| `estop` | `{source: "host" \| "device", reason: number, reasonLabel: string}` | `source = "device"` 时由 `CMD_STATE` 的**锁存类** `reason 0x02/0x08/0x10/0x11/0x12` 推送派生；前端必须弹红条并高亮急停。`0x07`（链路看门狗 / 软超时）只使设备回到 `IDLE`、**不锁存**，不得派生急停红条，也不需要 `ESTOP_RESET` |
 | `profile` | `ProfileView` | Profile 变化（重连后机型改变）时广播 |
 | `telemetry_meta` | `{channels: [{ch, name, series: [{id, name, unit, displayUnit?, kind, wrapMod?, decimals?}]}]}` | Profile 内 `telemetryChannels` 的展示元数据；**Profile 优先于** `config.sample/telemetry/<蓝牙型号>.json` |
 | `notice`（既有） | `{code, message, action}` | 能力位拒绝（`2008`/`3002`）、未知机型保守限幅提示、`WHEEL_MAP_ID` 不可持久化（`2005`）等均走此事件 |

@@ -100,5 +100,8 @@ bt-debugd gate seal --file <规则文件>
 
 - 门禁层 = 规则文件与叠加裁决（本文件）；校验层 = 运行时执行（R1/R2）。
 - 校验层的下行拒绝顺序：门禁 block → 参数表范围/类型 → 状态权限。
+- `fault` 状态下状态权限默认拒绝一切写；唯一窄例外是 `ESTOP_RESET`（写 1 解除锁存），
+  且仅限 `fault`：`self_test` / `calibrating` / `disconnected` 仍全禁。门禁侧还必须用
+  `states` 规则显式允许 `fault`，否则会在第一步就被挡住。
 - 上行只标记不阻断（V1）：门禁 flag 与参数表 `outOfRange=flag` 合并为「非法」标记。
 - 规则解析失败不进入校验层，直接拒绝启动（1xxx 不参与，归 3xxx）。

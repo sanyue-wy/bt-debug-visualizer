@@ -2,8 +2,8 @@
   "_header": {
     "magic": "BTDG",
     "schema_version": 1,
-    "payload_len": 992,
-    "crc32": 621161925
+    "payload_len": 1130,
+    "crc32": 2695752292
   },
-  "payload": {"rules":[{"id":"pos-kp-range","type":"range","target":{"param":"POS_KP"},"min":0.0,"max":8.0,"on_violation":"block"},{"id":"gyro-bias-step","type":"step","target":{"param":"GYRO_BIAS_X"},"step":0.001},{"id":"gyro-filt-enum","type":"enum","target":{"param":"GYRO_FILT"},"values":[0.0,1.0,2.0]},{"id":"pos-i-le-out","type":"compare","target":{"group":"位置环"},"left":"POS_I_LIM","op":"<=","right":"POS_OUT_LIM"},{"id":"spd-i-le-out","type":"compare","target":{"group":"速度环"},"left":"SPD_I_LIM","op":"<=","right":"SPD_OUT_LIM"},{"id":"gyro-write-idle","type":"states","target":{"group":"陀螺仪"},"allowed":["idle"],"direction":"write"},{"id":"cg-offset-write-idle","type":"states","target":{"param":"CG_OFFSET"},"allowed":["idle"],"direction":"write"},{"id":"wheel-dia-write-idle","type":"states","target":{"param":"WHEEL_DIA"},"allowed":["idle"],"direction":"write"},{"id":"enc-cpr-write-idle","type":"states","target":{"param":"ENC_CPR"},"allowed":["idle"],"direction":"write"}]}
+  "payload": {"rules":[{"id":"pos-kp-range","type":"range","target":{"param":"POS_KP"},"min":0.0,"max":8.0,"on_violation":"block"},{"id":"gyro-bias-step","type":"step","target":{"param":"GYRO_BIAS_X"},"step":0.001},{"id":"gyro-filt-enum","type":"enum","target":{"param":"GYRO_FILT"},"values":[0.0,1.0,2.0]},{"id":"pos-i-le-out","type":"compare","target":{"group":"位置环"},"left":"POS_I_LIM","op":"<=","right":"POS_OUT_LIM"},{"id":"spd-i-le-out","type":"compare","target":{"group":"速度环"},"left":"SPD_I_LIM","op":"<=","right":"SPD_OUT_LIM"},{"id":"gyro-write-idle","type":"states","target":{"group":"陀螺仪"},"allowed":["idle"],"direction":"write"},{"id":"cg-offset-write-idle","type":"states","target":{"param":"CG_OFFSET"},"allowed":["idle"],"direction":"write"},{"id":"wheel-dia-write-idle","type":"states","target":{"param":"WHEEL_DIA"},"allowed":["idle"],"direction":"write"},{"id":"enc-cpr-write-idle","type":"states","target":{"param":"ENC_CPR"},"allowed":["idle"],"direction":"write"},{"id":"gate-hc05-not-fault","type":"states","target":{"all":true},"allowed":["idle","running","calibrating","sleep"],"direction":"write"}]}
 }

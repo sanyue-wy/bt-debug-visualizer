@@ -21,6 +21,9 @@ pub use errors::{
     DOWNSTREAM_OUT_OF_RANGE, ILLEGAL_VALUE, STATE_NOT_ALLOWED, UNSUPPORTED_PARAM, UPSTREAM_OUT_OF_RANGE,
 };
 
+/// The one parameter a faulted device accepts: writing `1` clears the latched estop / fault.
+pub const ESTOP_RESET_PARAM: &str = "ESTOP_RESET";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
     pub code: u16,
@@ -113,8 +116,15 @@ pub fn check_write<'a>(
     }
 
     // 3. device state permission
+    //
+    // `fault` is read-only except for the explicit latch reset: the firmware refuses every
+    // motion command until `ESTOP_RESET = 1`, so leaving this write blocked would make a
+    // `0x10..0x12` fault impossible to clear from the host. The exception is fault-only —
+    // self-test / calibrating / disconnected stay fully closed.
     let perms = permissions(req.state);
-    if !perms.write {
+    let estop_reset_in_fault =
+        param.id == ESTOP_RESET_PARAM && req.state == DeviceState::Fault;
+    if !perms.write && !estop_reset_in_fault {
         return Err(Violation::new(
             STATE_NOT_ALLOWED,
             &param.id,
@@ -242,6 +252,7 @@ mod tests {
                 param("POS_KP", DType::Float32, 0.0, 10.0, 0.01, Access::Rw),
                 param("MODE", DType::Uint8, 0.0, 3.0, 1.0, Access::Rw),
                 param("HW_REV", DType::Uint16, 0.0, 65535.0, 1.0, Access::R),
+                param(ESTOP_RESET_PARAM, DType::Uint8, 0.0, 1.0, 1.0, Access::Rw),
             ],
         }
     }
@@ -288,6 +299,28 @@ mod tests {
         // AC-42: 故障中仍允许读
         assert!(read_allowed(DeviceState::Fault));
         assert!(!read_allowed(DeviceState::Disconnected));
+    }
+
+    #[test]
+    fn estop_reset_is_the_only_write_allowed_in_fault() {
+        let t = table();
+        let values = HashMap::new();
+        assert!(
+            check_write(&t, None, &req(ESTOP_RESET_PARAM, 1.0, DeviceState::Fault, &values)).is_ok(),
+            "a fault latch must be clearable through the explicit reset"
+        );
+        assert_eq!(
+            check_write(&t, None, &req("POS_KP", 2.0, DeviceState::Fault, &values)).unwrap_err().code,
+            STATE_NOT_ALLOWED
+        );
+        // The exception is fault-only: other closed states stay closed for the reset as well.
+        for state in [DeviceState::SelfTest, DeviceState::Calibrating, DeviceState::Disconnected] {
+            assert_eq!(
+                check_write(&t, None, &req(ESTOP_RESET_PARAM, 1.0, state, &values)).unwrap_err().code,
+                STATE_NOT_ALLOWED,
+                "{state:?}"
+            );
+        }
     }
 
     #[test]

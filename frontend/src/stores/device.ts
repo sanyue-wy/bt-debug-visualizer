@@ -437,13 +437,21 @@ export const useDevice = defineStore('device', () => {
         }
         break
       case 'estop':
-        // Device-side estop rises from CMD_STATE reasons; the UI must show a red bar.
+        // Only latched stops reach this event (soft 0x07 is filtered by the host). A fault
+        // (0x10..0x12) is a latch too, but the bar must not call it a plain estop.
         estop.value = { source: ev.source, reason: ev.reason, reasonLabel: ev.reasonLabel, atMs: Date.now() }
-        pushEvent({ t: Date.now(), type: 'notice', text: `急停（${ev.source === 'host' ? '上位机' : '设备'}）：${ev.reasonLabel}`, code: ev.reason })
-        toast('err', `急停：${ev.reasonLabel}`, ev.source === 'device' ? '设备本地触发' : '上位机触发')
+        {
+          const kind = ev.reason >= 0x10 ? '故障锁存' : '急停'
+          const source = ev.source === 'host' ? '上位机' : '设备上报'
+          pushEvent({ t: Date.now(), type: 'notice', text: `${kind}（${source}）：${ev.reasonLabel}`, code: ev.reason })
+          toast('err', `${kind}：${ev.reasonLabel}`, ev.source === 'device' ? '设备上报，运动已锁存' : '上位机触发')
+        }
         break
       case 'profile':
         profile.value = ev
+        // Handshake completion is what makes the negotiated caps available; re-read the
+        // status snapshot so a page opened before HELLO leaves v1.2 fallback immediately.
+        void refresh()
         break
       case 'telemetry_meta':
         telemetryMetaV13.value = ev.channels
@@ -464,8 +472,24 @@ export const useDevice = defineStore('device', () => {
 
   async function refresh() {
     const r = await request<Status>('status')
-    if (r.ok) status.value = r.data
-    else if (r.error.code !== 5009) toast('err', r.error.message)
+    if (r.ok) {
+      status.value = r.data
+      syncCapsFromStatus(r.data)
+    } else if (r.error.code !== 5009) toast('err', r.error.message)
+  }
+
+  /**
+   * The WS `hello` event is sent when the socket opens. If the device handshake finishes
+   * afterwards (opening the page during auto-connect), that first hello carries the generic
+   * v1.2 profile (`caps = 0`) and no later event re-sends the capability bits — the profile
+   * panel updates but the v1.2 banner stays stuck. `status.hello` is the session's negotiated
+   * HELLO, so it is the authority for this sync.
+   */
+  function syncCapsFromStatus(s: Status) {
+    if (!s.hello) return
+    caps.value = s.hello.caps ?? 0
+    capsFallback.value = s.hello.capsFallback ?? s.hello.caps == null
+    deviceModel.value = s.hello.deviceModel ?? ''
   }
 
   async function readAll(silent = false) {

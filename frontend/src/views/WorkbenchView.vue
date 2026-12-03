@@ -367,8 +367,12 @@ const estopResetting = ref(false)
 async function clearEstopLatch() {
   estopResetting.value = true
   try {
-    await dev.writeParam('ESTOP_RESET', 1)
+    const out = await dev.writeParam('ESTOP_RESET', 1)
+    if (!out) return
     await dev.readParam('ESTOP_RESET', true)
+    // The device cleared the latch; retire the red bar too. A dismissed bar is not a reset —
+    // only this explicit write (or a new device fault) changes the latch state.
+    dev.dismissEstop()
   } finally {
     estopResetting.value = false
   }
@@ -627,7 +631,9 @@ onMounted(() => {
         <p v-if="noGyro" class="notice">无陀螺仪（未协商到 CAP_IMU_GYRO）：航向为编码器推算，转向随时间累积误差。</p>
         <p v-if="!chassisSupported" class="notice">未协商到底盘能力位（CAP_CHASSIS_DIFF / CAP_CHASSIS_MECANUM），底盘按钮不可用。</p>
         <p v-if="estopResetSupported" class="notice">
-          急停/故障锁存中时，运动指令会回 <code>4 (State)</code>。先点「复位急停」再发指令。
+          急停（<code>0x02/0x08</code>）与故障锁存（<code>0x10–0x12</code>）期间，运动指令会回
+          <code>4 (State)</code>；先点「复位急停」再发指令。软超时（<code>0x07</code>）只停车、不锁存，
+          不需要复位。
           <button class="btn" :disabled="estopResetting" @click="clearEstopLatch(); blurEv($event)">
             {{ estopResetting ? '复位中…' : '复位急停' }}
           </button>
@@ -637,7 +643,7 @@ onMounted(() => {
           <label>直行速度 <input class="num" type="number" step="10" v-model.number="chassis.lineSpeed" /> mm/s<template v-if="maxSpeed">（≤ {{ maxSpeed }}）</template></label>
           <label>转向角度 <input class="num" type="number" step="15" v-model.number="chassis.angle" /> deg<template v-if="maxTurnDeg">（≤ {{ maxTurnDeg }}）</template></label>
           <label>转向速度 <input class="num" type="number" step="5" v-model.number="chassis.turnSpeed" /> deg/s<template v-if="rotateSpeed">（≤ {{ rotateSpeed.max }}）</template></label>
-          <label>超时 <input class="num" type="number" min="1" step="100" v-model.number="chassis.timeoutMs" /> ms<template v-if="chassis.timeoutMs < 1">（0 会被固件当作"自动估算"，不是不限时）</template></label>
+          <label>超时 <input class="num" type="number" min="0" step="100" v-model.number="chassis.timeoutMs" /> ms<template v-if="chassis.timeoutMs < 1">（0 = 不设端口 deadline，运动层默认 15 s；不是不限时）</template></label>
         </div>
         <div class="chassis-btns">
           <button class="btn danger" :disabled="chassisLock" @click="onChassis(0, $event)">停止</button>

@@ -147,10 +147,11 @@ function quickDiff() {
 
     <div v-if="dev.estop || capsBanner" class="alertbar" :class="{ danger: !!dev.estop }">
       <template v-if="dev.estop">
-        <span class="tag">急停</span>
+        <span class="tag">{{ dev.estop.reason >= 0x10 ? '故障锁存' : '急停' }}</span>
         <span class="txt">
-          {{ dev.estop.source === 'host' ? '上位机触发' : '设备本地触发' }} · {{ dev.estop.reasonLabel }}
+          {{ dev.estop.source === 'host' ? '上位机触发' : '设备上报' }} · {{ dev.estop.reasonLabel }}
           <span class="mono">(0x{{ dev.estop.reason.toString(16).padStart(2, '0') }})</span>
+          · 运动已锁存，需在「整车」点「复位急停」
         </span>
         <button class="ab-close" @click="dev.dismissEstop()">知道了</button>
       </template>
