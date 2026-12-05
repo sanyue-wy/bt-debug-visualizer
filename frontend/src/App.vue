@@ -238,6 +238,7 @@ function quickDiff() {
           <dt>参数总数</dt><dd>{{ dev.params.length }}</dd>
           <dt>非法参数</dt><dd>{{ dev.illegal.size }}</dd>
           <dt>参数表业务</dt><dd>{{ dev.table?.businessType ?? '—' }}</dd>
+          <dt>设备 UID</dt><dd class="mono" :title="dev.uid">{{ dev.uid ? dev.uid.slice(-8) : '—' }}</dd>
         </dl>
         <p class="mini">协议版本、UID、固件版本均来自设备 HELLO；左上角状态色只反映链路与设备上报状态。</p>
       </div>
