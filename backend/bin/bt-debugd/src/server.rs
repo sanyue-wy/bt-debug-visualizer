@@ -18,7 +18,7 @@ use crate::configmap;
 use crate::host::{self, HostHandle};
 use crate::paths;
 use crate::metrics::{Metrics, MetricsSnapshot};
-use crate::pipeline::{self, Pipeline, PipelineCmd, ServerEvent};
+use crate::pipeline::{self, Pipeline, PipelineCmd, PipelineSender, PipelineSendError, ServerEvent};
 use crate::security;
 use crate::session::DeviceRuntime;
 use crate::settings::Performance;
@@ -46,9 +46,20 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tower_http::services::{ServeDir, ServeFile};
 use transport::{BluetoothTransport, TransportError};
+
+const BROADCAST_CAPACITY: usize = 2048;
+const WS_OUTBOUND_QUEUE_CAPACITY: usize = 64;
+const WS_OUTBOUND_BYTE_CAPACITY: usize = 512 * 1024;
+const WS_CLIENT_CAPACITY: usize = 32;
+const WS_REQUEST_CAPACITY: usize = 64;
+const WS_STOP_REQUEST_CAPACITY: usize = 16;
+const WS_REQUEST_CAPACITY_PER_CLIENT: usize = 32;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLAY_REQUEST_CAPACITY: usize = 2;
+const MAX_REPLAY_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// How a link is (re)opened. Kept so the watchdog can reconnect without asking the UI again.
 #[derive(Clone)]
@@ -88,7 +99,13 @@ pub struct AppState {
     pub started: Instant,
     pub metrics: Arc<Metrics>,
     pub bus: broadcast::Sender<ServerEvent>,
-    pub pipeline_tx: mpsc::UnboundedSender<PipelineCmd>,
+    pub pipeline_tx: PipelineSender,
+    /// Bound outstanding WS tasks, including tasks waiting on device I/O or BLE scans.
+    ws_requests: Arc<Semaphore>,
+    /// Emergency stops have independent admission even when ordinary requests are saturated.
+    ws_stop_requests: Arc<Semaphore>,
+    ws_client_slots: Arc<Semaphore>,
+    replay_requests: Arc<Semaphore>,
     pub device: Arc<Mutex<DeviceRuntime>>,
     pub config_dir: PathBuf,
     pub dist_dir: PathBuf,
@@ -140,10 +157,11 @@ impl AppState {
         shutdown_tx: mpsc::Sender<()>,
         debug: DebugBuffer,
         sim: host::SimOptions,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<PipelineCmd>) {
-        let (bus, _) = broadcast::channel(2048);
-        let (pipeline_tx, pipeline_rx) = mpsc::unbounded_channel();
+    ) -> (Arc<Self>, mpsc::Receiver<PipelineCmd>) {
+        let (bus, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (pipeline_tx, pipeline_rx) = mpsc::channel(pipeline::PIPELINE_QUEUE_CAPACITY);
         let metrics = Arc::new(Metrics::default());
+        let pipeline_tx = PipelineSender::new(pipeline_tx, metrics.clone());
         let perf = Arc::new(RwLock::new(perf.clone()));
         let client = Arc::new(Client::new(perf.read().unwrap().retry_policy(), false));
         let device = Arc::new(Mutex::new(DeviceRuntime::new()));
@@ -174,6 +192,10 @@ impl AppState {
             metrics,
             bus,
             pipeline_tx,
+            ws_requests: Arc::new(Semaphore::new(WS_REQUEST_CAPACITY)),
+            ws_stop_requests: Arc::new(Semaphore::new(WS_STOP_REQUEST_CAPACITY)),
+            ws_client_slots: Arc::new(Semaphore::new(WS_CLIENT_CAPACITY)),
+            replay_requests: Arc::new(Semaphore::new(REPLAY_REQUEST_CAPACITY)),
             device,
             config_dir,
             dist_dir,
@@ -206,10 +228,12 @@ impl AppState {
             .unwrap_or_else(|_| Arc::new(pdef::ActiveProfile::generic_v1_2()))
     }
 
-    pub fn spawn_pipeline(&self, rx: mpsc::UnboundedReceiver<PipelineCmd>) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_pipeline(&self, rx: mpsc::Receiver<PipelineCmd>) -> tokio::task::JoinHandle<()> {
         let pipeline = Pipeline::new(self.bus.clone(), self.metrics.clone(), self.client.clone(), self.host.clone());
+        let link_updates = self.pipeline_tx.subscribe_links();
         tokio::spawn(pipeline::run(
             rx,
+            link_updates,
             pipeline,
             self.bus.clone(),
             self.device.clone(),
@@ -245,7 +269,7 @@ impl AppState {
             .map_err(|e| (e.code(), e.to_string()))?;
         // The transport event is queued; HELLO may go out before the pipeline processes it.
         self.client.set_link(true);
-        self.host.set_link(true);
+        self.host.set_link(true).map_err(|e| (e.code, e.message))?;
         tracing::info!(target: "audit", link = %name, "link opened; starting handshake");
         match self.host.hello().await {
             Ok(_status) => {
@@ -270,7 +294,9 @@ impl AppState {
     pub fn disconnect_link(&self) {
         *self.link.lock().unwrap() = None;
         self.client.set_link(false);
-        self.host.set_link(false);
+        if let Err(e) = self.host.set_link(false) {
+            tracing::warn!(target: "audit", code = e.code, "disconnect notification failed: {}", e.message);
+        }
         self.device.lock().unwrap().disconnect();
         let _ = self.bus.send(ServerEvent::Link { connected: false, name: String::new(), link_type: "mock", link_name: String::new() });
     }
@@ -402,6 +428,27 @@ fn metrics_json(app: &AppState) -> MetricsSnapshot {
     let (link, state, _) = device_snapshot(app);
     snap.device_link = link;
     snap.device_state = state.as_str().to_string();
+    snap.pipeline_queue_depth = app.pipeline_tx.len();
+    snap.pipeline_queue_capacity = app.pipeline_tx.capacity();
+    snap.host_queue_depth = app.host.normal_queue_len();
+    snap.host_urgent_queue_depth = app.host.urgent_queue_len();
+    snap.host_push_dropped = app.host.push_dropped();
+    snap.host_push_queue_depth = app.host.push_queue_len();
+    snap.host_safety_push_coalesced = app.host.safety_push_coalesced();
+    snap.host_queue_capacity = app.host.normal_queue_capacity();
+    snap.host_urgent_queue_capacity = app.host.urgent_queue_capacity();
+    snap.host_push_queue_capacity = app.host.push_queue_capacity();
+    snap.ws_outbound_queue_capacity_per_client = WS_OUTBOUND_QUEUE_CAPACITY;
+    snap.ws_outbound_queue_byte_capacity_per_client = WS_OUTBOUND_BYTE_CAPACITY;
+    snap.ws_client_capacity = WS_CLIENT_CAPACITY;
+    snap.ws_outbound_queue_bytes_high_water = app.metrics.ws_outbound_queue_bytes_high_water.load(Ordering::Relaxed);
+    snap.ws_request_capacity = WS_REQUEST_CAPACITY + WS_STOP_REQUEST_CAPACITY;
+    snap.ws_requests_in_flight = snap.ws_request_capacity
+        - app.ws_requests.available_permits() - app.ws_stop_requests.available_permits();
+    snap.replay_request_capacity = REPLAY_REQUEST_CAPACITY;
+    snap.replay_requests_in_flight = REPLAY_REQUEST_CAPACITY - app.replay_requests.available_permits();
+    snap.broadcast_ring_depth = app.bus.len();
+    snap.broadcast_capacity = BROADCAST_CAPACITY;
     snap
 }
 
@@ -484,11 +531,22 @@ async fn api_write_param(
 async fn api_replay(
     State(app): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Json(body): Json<serde_json::Value>,
+    request: Request,
 ) -> Response {
     if !security::peer_is_loopback(&addr) {
         return admin_error(StatusCode::FORBIDDEN, TOKEN_INVALID, "仅本机可调用");
     }
+    let _replay_permit = match app.replay_requests.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return admin_error(StatusCode::SERVICE_UNAVAILABLE, DEVICE_BUSY, "当前有其他回放任务，请稍后重试"),
+    };
+    let body = match axum::body::to_bytes(request.into_body(), MAX_REPLAY_BODY_BYTES).await {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) => value,
+            Err(error) => return admin_error(StatusCode::BAD_REQUEST, INJECTION_REJECTED, format!("JSON 解析失败: {error}")),
+        },
+        Err(error) => return admin_error(StatusCode::PAYLOAD_TOO_LARGE, INJECTION_REJECTED, format!("回放请求过大或读取失败: {error}")),
+    };
     let Some(frames) = body.get("frames").and_then(|v| v.as_array()) else {
         return admin_error(StatusCode::BAD_REQUEST, errors::INJECTION_REJECTED, "缺少 frames 数组");
     };
@@ -502,9 +560,10 @@ async fn api_replay(
         if let Some(hex) = frame.get("hex").and_then(|v| v.as_str()) {
             match decode_hex(hex) {
                 Ok(bytes) => {
-                    Metrics::inc(&app.metrics.injections, 1);
-                    let _ = app.pipeline_tx.send(PipelineCmd::Injection(bytes));
-                    bytes_ok += 1;
+                    match app.pipeline_tx.send_injection(bytes).await {
+                        Ok(()) => bytes_ok += 1,
+                        Err(error) => errors_out.push(json!({ "index": i, "error": pipeline_error_detail(error) })),
+                    }
                 }
                 Err(e) => errors_out.push(json!({ "index": i, "error": e })),
             }
@@ -532,9 +591,10 @@ async fn api_replay(
                 l2.extend_from_slice(&payload);
                 match framing::encode(&l2) {
                     Ok(bytes) => {
-                        Metrics::inc(&app.metrics.injections, 1);
-                        let _ = app.pipeline_tx.send(PipelineCmd::Injection(bytes));
-                        l2_ok += 1;
+                        match app.pipeline_tx.send_injection(bytes).await {
+                            Ok(()) => l2_ok += 1,
+                            Err(error) => errors_out.push(json!({ "index": i, "error": pipeline_error_detail(error) })),
+                        }
                     }
                     Err(e) => errors_out.push(json!({ "index": i, "error": e.to_string() })),
                 }
@@ -680,7 +740,14 @@ async fn ws_handler(
         return reject(5002, "non-loopback peer");
     }
     match security::authorize_ws(supplied.as_deref(), origin, &app.token, app.port) {
-        Ok(()) => ws.on_upgrade(move |socket| client_loop(socket, app)),
+        Ok(()) => {
+            let permit = match app.ws_client_slots.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+            ws.max_message_size(256 * 1024).max_frame_size(256 * 1024)
+                .on_upgrade(move |socket| client_loop(socket, app, permit))
+        }
         Err((code, message)) => reject(code, message),
     }
 }
@@ -699,11 +766,100 @@ impl Drop for WsGuard {
     }
 }
 
-async fn client_loop(socket: WebSocket, app: Arc<AppState>) {
+/// A queued response owns its gauge entry so closing a slow client also clears its backlog.
+struct WsResponse {
+    text: String,
+    bytes: u64,
+    client_bytes: Arc<std::sync::atomic::AtomicU64>,
+    metrics: Arc<Metrics>,
+}
+
+impl Drop for WsResponse {
+    fn drop(&mut self) {
+        self.metrics.ws_outbound_queue_depth.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.ws_outbound_queue_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.client_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct WsOutput {
+    tx: mpsc::Sender<WsResponse>,
+    failed: watch::Sender<bool>,
+    requests: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
+    queued_bytes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl WsOutput {
+    fn send(&self, text: String) {
+        let bytes = text.len() as u64;
+        if !reserve_limited_bytes(&self.queued_bytes, bytes, WS_OUTBOUND_BYTE_CAPACITY as u64) {
+            self.fail_slow_client();
+            return;
+        }
+        self.metrics.ws_outbound_queue_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let permit = match self.tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.metrics.ws_outbound_queue_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                self.fail_slow_client();
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.metrics.ws_outbound_queue_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                return;
+            }
+        };
+        let depth = self.tx.max_capacity() - self.tx.capacity();
+        self.metrics.ws_outbound_queue_high_water.fetch_max(depth as u64, Ordering::Relaxed);
+        let bytes_depth = self.queued_bytes.load(Ordering::Relaxed);
+        self.metrics.ws_outbound_queue_bytes_high_water.fetch_max(bytes_depth, Ordering::Relaxed);
+        Metrics::inc(&self.metrics.ws_outbound_queue_depth, 1);
+        permit.send(WsResponse { text, bytes, client_bytes: self.queued_bytes.clone(), metrics: self.metrics.clone() });
+    }
+
+    fn fail_slow_client(&self) {
+        if !self.failed.send_replace(true) {
+            Metrics::inc(&self.metrics.ws_outbound_overflows, 1);
+            tracing::warn!(target: "audit", "WebSocket response queue limit reached; closing slow client");
+        }
+    }
+}
+
+fn reserve_limited_bytes(counter: &std::sync::atomic::AtomicU64, bytes: u64, limit: u64) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(total) = current.checked_add(bytes).filter(|total| *total <= limit) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(current, total, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+struct RequestPermits {
+    _global: OwnedSemaphorePermit,
+    _client: Option<OwnedSemaphorePermit>,
+}
+
+async fn client_loop(socket: WebSocket, app: Arc<AppState>, _client_permit: OwnedSemaphorePermit) {
     app.metrics.ws_clients.fetch_add(1, Ordering::Relaxed);
     let _guard = WsGuard(app.metrics.clone());
     let (mut sink, mut stream) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::channel::<WsResponse>(WS_OUTBOUND_QUEUE_CAPACITY);
+    let (failed, mut failed_rx) = watch::channel(false);
+    let out = WsOutput {
+        tx: out_tx,
+        failed,
+        requests: Arc::new(Semaphore::new(WS_REQUEST_CAPACITY_PER_CLIENT)),
+        metrics: app.metrics.clone(),
+        queued_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
     let mut bus = app.bus.subscribe();
 
     let (link, state, name) = device_snapshot(&app);
@@ -729,36 +885,52 @@ async fn client_loop(socket: WebSocket, app: Arc<AppState>) {
         "linkType": app.link.lock().map(|l| l.as_ref().map(|s| s.link_type()).unwrap_or("mock")).unwrap_or("mock"),
         "linkName": name,
     });
-    if sink.send(Message::Text(hello.to_string())).await.is_err() {
+    if !matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(Message::Text(hello.to_string()))).await, Ok(Ok(()))) {
         return;
     }
 
-    let writer = tokio::spawn(async move {
+    let metrics = app.metrics.clone();
+    let writer = async move {
         loop {
-            tokio::select! {
-                Some(text) = out_rx.recv() => {
-                    if sink.send(Message::Text(text)).await.is_err() { break; }
-                }
+            let text = tokio::select! {
+                biased;
+                Some(mut response) = out_rx.recv() => std::mem::take(&mut response.text),
                 ev = bus.recv() => match ev {
                     Ok(ev) => {
-                        if let Ok(text) = serde_json::to_string(&ev) {
-                            if sink.send(Message::Text(text)).await.is_err() { break; }
+                        match serde_json::to_string(&ev) {
+                            Ok(text) => text,
+                            Err(_) => continue,
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(dropped = n, "frontend is slow; telemetry batch dropped");
+                        Metrics::inc(&metrics.broadcast_lagged, n);
+                        tracing::warn!(target: "audit", dropped = n, "WebSocket subscriber lagged; closing client to refresh state");
+                        break;
                     }
                     Err(_) => break,
                 },
+            };
+            if !matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(Message::Text(text))).await, Ok(Ok(()))) {
+                break;
             }
         }
-    });
+    };
+    tokio::pin!(writer);
 
-    while let Some(msg) = stream.next().await {
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = &mut writer => break,
+            _ = failed_rx.changed() => break,
+            msg = stream.next() => match msg {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
         match msg {
             Ok(Message::Text(text)) => {
                 app.metrics.ws_messages.fetch_add(1, Ordering::Relaxed);
-                handle_client_text(&text, &app, &out_tx);
+                handle_client_text(&text, &app, &out);
             }
             // Protocol-level pings are answered by the WebSocket implementation.
             Ok(Message::Ping(_)) => {}
@@ -766,10 +938,9 @@ async fn client_loop(socket: WebSocket, app: Arc<AppState>) {
             Ok(_) => {}
         }
     }
-    writer.abort();
 }
 
-fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSender<String>) {
+fn handle_client_text(text: &str, app: &Arc<AppState>, out: &WsOutput) {
     let msg: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
@@ -778,17 +949,38 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
         }
     };
     let ty = msg.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let reply = Reply { out: out.clone(), rid: msg.get("rid").and_then(|v| v.as_u64()) };
+    let mut reply = Reply { out: out.clone(), rid: msg.get("rid").and_then(|v| v.as_u64()), _permits: None };
+    let stop = matches!(ty.as_str(), "estop" | "link.disconnect");
+    let global_slots = if stop { &app.ws_stop_requests } else { &app.ws_requests };
+    let global = match global_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            reply.err(&ty, DEVICE_BUSY, "待处理请求已达上限，请稍后重试");
+            return;
+        }
+    };
+    let client = if stop {
+        None
+    } else {
+        match out.requests.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                reply.err(&ty, DEVICE_BUSY, "当前连接的待处理请求已达上限，请稍后重试");
+                return;
+            }
+        }
+    };
+    reply._permits = Some(Arc::new(RequestPermits { _global: global, _client: client }));
     match ty.as_str() {
         "debug.inject" => {
             let hex = msg.get("hex").and_then(|v| v.as_str()).unwrap_or("");
             match decode_hex(hex) {
                 Ok(bytes) => {
-                    if app.pipeline_tx.send(PipelineCmd::Injection(bytes)).is_err() {
-                        send_injection_error(out, "字节管线不可用");
+                    if let Err(error) = app.pipeline_tx.try_send_injection(bytes) {
+                        reply.err("debug.inject", DEVICE_BUSY, error.to_string());
                     }
                 }
-                Err(e) => send_injection_error(out, &e),
+                Err(e) => reply.bad("debug.inject", &e),
             }
         }
         "debug.inject_l2" => {
@@ -820,8 +1012,8 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
             l2.extend_from_slice(&payload);
             match framing::encode(&l2) {
                 Ok(bytes) => {
-                    if app.pipeline_tx.send(PipelineCmd::Injection(bytes.clone())).is_err() {
-                        send_injection_error(out, "字节管线不可用");
+                    if let Err(error) = app.pipeline_tx.try_send_injection(bytes.clone()) {
+                        reply.err("debug.inject_l2", DEVICE_BUSY, error.to_string());
                     } else {
                         reply.ok("debug.inject_l2", json!({ "bytes": bytes.len() }));
                     }
@@ -830,10 +1022,14 @@ fn handle_client_text(text: &str, app: &Arc<AppState>, out: &mpsc::UnboundedSend
             }
         }
         "debug.reset" => {
-            let _ = app.pipeline_tx.send(PipelineCmd::Reset);
+            if let Err(error) = app.pipeline_tx.try_reset() {
+                reply.err("debug.reset", DEVICE_BUSY, error.to_string());
+            } else {
+                reply.ok("debug.reset", json!({ "reset": true }));
+            }
         }
         "ping" => {
-            let _ = out.send(json!({ "type": "pong", "t": now_ms() }).to_string());
+            out.send(json!({ "type": "pong", "t": now_ms() }).to_string());
         }
         "config.table" => {
             let table = app.table.clone();
@@ -1313,8 +1509,9 @@ fn arg_f32(msg: &serde_json::Value, key: &str) -> Option<f32> {
 /// One pending WS request. The reply echoes `rid` so concurrent commands cannot be mixed up.
 #[derive(Clone)]
 struct Reply {
-    out: mpsc::UnboundedSender<String>,
+    out: WsOutput,
     rid: Option<u64>,
+    _permits: Option<Arc<RequestPermits>>,
 }
 
 impl Reply {
@@ -1322,7 +1519,7 @@ impl Reply {
         if let (Some(rid), Some(obj)) = (self.rid, value.as_object_mut()) {
             obj.insert("rid".into(), json!(rid));
         }
-        let _ = self.out.send(value.to_string());
+        self.out.send(value.to_string());
     }
 
     fn ok(&self, req: &str, data: serde_json::Value) {
@@ -1348,13 +1545,17 @@ impl Reply {
     }
 }
 
-fn send_injection_error(out: &mpsc::UnboundedSender<String>, detail: &str) {
+fn send_injection_error(out: &WsOutput, detail: &str) {
     let info: &'static ErrorDef = lookup(INJECTION_REJECTED).unwrap();
     tracing::warn!(target: "audit", code = INJECTION_REJECTED, "{detail}");
-    let _ = out.send(
+    out.send(
         json!({ "type": "error", "code": INJECTION_REJECTED, "message": info.meaning, "detail": detail })
             .to_string(),
     );
+}
+
+fn pipeline_error_detail(error: PipelineSendError) -> String {
+    error.to_string()
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -1453,6 +1654,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_queue_closes_slow_client_and_releases_queued_bytes() {
+        let metrics = Arc::new(Metrics::default());
+        let (tx, rx) = mpsc::channel(1);
+        let (failed, mut failed_rx) = watch::channel(false);
+        let output = WsOutput {
+            tx,
+            failed,
+            requests: Arc::new(Semaphore::new(1)),
+            metrics: metrics.clone(),
+            queued_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+
+        output.send("first".into());
+        assert_eq!(metrics.ws_outbound_queue_depth.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.ws_outbound_queue_bytes.load(Ordering::Relaxed), 5);
+        output.send("second".into());
+        assert_eq!(metrics.ws_outbound_overflows.load(Ordering::Relaxed), 1);
+        failed_rx.changed().await.unwrap();
+        assert!(*failed_rx.borrow_and_update());
+
+        drop(rx);
+        assert_eq!(metrics.ws_outbound_queue_depth.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.ws_outbound_queue_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn index_html_is_placeholder_without_dist() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _rx) = mpsc::channel(1);
@@ -1501,7 +1728,9 @@ pub fn spawn_watchdog(app: Arc<AppState>) {
                 action: "等待自动重连，或检查模块供电与配对",
             });
             app.client.set_link(false);
-            app.host.set_link(false);
+            if let Err(e) = app.host.set_link(false) {
+                tracing::warn!(target: "audit", code = e.code, "watchdog could not queue link loss: {}", e.message);
+            }
             app.device.lock().unwrap().disconnect();
             let _ = app.bus.send(ServerEvent::Link { connected: false, name: String::new(), link_type: "mock", link_name: String::new() });
 

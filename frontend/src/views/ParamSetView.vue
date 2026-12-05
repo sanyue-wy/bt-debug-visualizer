@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { useDevice } from '../stores/device'
 import type { DiffEntry } from '../types/protocol'
 import { fmtTime, fmtValue } from '../utils/params'
+import { isTriggerParam } from '../utils/command-safety'
 
 const dev = useDevice()
 const newName = ref('')
@@ -39,7 +40,7 @@ const sameCount = computed(() => diff.value?.entries.filter((e) => e.kind === 's
 const localChanged = computed(() => {
   const map: Record<string, number> = {}
   for (const e of diff.value?.entries ?? []) {
-    if ((e.kind === 'changed' || e.kind === 'only_local') && e.local != null) map[e.paramId] = e.local
+    if (!isTriggerParam(e.paramId) && (e.kind === 'changed' || e.kind === 'only_local') && e.local != null) map[e.paramId] = e.local
   }
   return map
 })
@@ -55,10 +56,10 @@ const busyDiff = computed(() => dev.busy === 'diff')
 const log = computed(() => [...(ps.value?.changeLog ?? [])].reverse().slice(0, 40))
 
 const RESULT_LABEL: Record<string, string> = {
-  applied: '已生效',
+  applied: '已接收（参数回读一致或触发器 ACK）',
   readback_mismatch: '回读不一致',
   rejected: '被拒绝',
-  timeout: '未生效(超时)',
+  timeout: '结果未确认（超时，可能已执行）',
   blocked: '校验阻断',
 }
 

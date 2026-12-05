@@ -18,6 +18,7 @@
 //! so the caller can offer a factory reset (never silently overwrite user data).
 
 use errors::{STORE_ARCHIVE_FAILED, STORE_MIGRATION_FAILED, STORE_SCHEMA_TOO_NEW, STORE_WRITE_FAILED};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::io::{Read, Write};
@@ -104,6 +105,15 @@ pub enum StoreNote {
 pub struct ReadOutcome {
     /// `None` only when no slot could be read (missing or both corrupt).
     pub payload: Option<serde_json::Value>,
+    pub source: SlotSource,
+    pub schema_version: u32,
+    pub notes: Vec<StoreNote>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedReadOutcome<T> {
+    /// `None` only when no slot could be read (missing or both corrupt).
+    pub payload: Option<T>,
     pub source: SlotSource,
     pub schema_version: u32,
     pub notes: Vec<StoreNote>,
@@ -204,6 +214,97 @@ pub fn load(
     }
 
     Ok(ReadOutcome { payload: None, source: SlotSource::Defaults, schema_version: current_schema, notes })
+}
+
+/// Read a slot directly into a typed payload after validating the raw JSON bytes.
+/// This avoids building an intermediate `serde_json::Value` tree for large append-only fields.
+/// Older schemas receive the same migration note as [`load`] when no migration hook is used.
+pub fn load_typed<T: DeserializeOwned>(pair: &SlotPair, current_schema: u32) -> Result<TypedReadOutcome<T>, StoreError> {
+    let mut notes = Vec::new();
+    let mut primary_reason = None;
+
+    if pair.primary().is_file() {
+        match std::fs::read_to_string(pair.primary()) {
+            Ok(text) => match parse_slot_typed::<T>(&text) {
+                Ok((payload, version)) => {
+                    return finish_typed(pair, payload, version, current_schema, SlotSource::Primary, notes);
+                }
+                Err(reason) => {
+                    notes.push(StoreNote::PrimaryCorrupt(reason.clone()));
+                    primary_reason = Some(reason);
+                }
+            },
+            Err(error) => {
+                let reason = format!("读取失败: {error}");
+                notes.push(StoreNote::PrimaryCorrupt(reason.clone()));
+                primary_reason = Some(reason);
+            }
+        }
+    }
+
+    if pair.backup().is_file() {
+        match std::fs::read_to_string(pair.backup()) {
+            Ok(text) => match parse_slot_typed::<T>(&text) {
+                Ok((payload, version)) => {
+                    notes.push(StoreNote::RecoveredFromBackup);
+                    if let Err(error) = atomic_write(pair.primary(), text.as_bytes()) {
+                        notes.push(StoreNote::PrimaryRewriteFailed(error.to_string()));
+                    }
+                    return finish_typed(pair, payload, version, current_schema, SlotSource::Backup, notes);
+                }
+                Err(reason) => {
+                    notes.push(StoreNote::BackupCorrupt(reason));
+                    notes.push(StoreNote::BothCorrupt);
+                }
+            },
+            Err(error) => {
+                notes.push(StoreNote::BackupCorrupt(format!("读取失败: {error}")));
+                notes.push(StoreNote::BothCorrupt);
+            }
+        }
+    } else if primary_reason.is_some() {
+        notes.push(StoreNote::BothCorrupt);
+    }
+
+    Ok(TypedReadOutcome { payload: None, source: SlotSource::Defaults, schema_version: current_schema, notes })
+}
+
+fn parse_slot_typed<T: DeserializeOwned>(text: &str) -> Result<(T, u32), String> {
+    let envelope: Envelope<'_> = serde_json::from_str(text).map_err(|error| format!("JSON 解析失败: {error}"))?;
+    if envelope.header.magic != MAGIC {
+        return Err(format!("magic 应为 \"{MAGIC}\"，实际为 \"{}\"", envelope.header.magic));
+    }
+    let raw = envelope.payload.get().as_bytes();
+    if envelope.header.payload_len != raw.len() {
+        return Err(format!(
+            "payload_len 不匹配（头部 {}，实际 {}）",
+            envelope.header.payload_len,
+            raw.len()
+        ));
+    }
+    let crc = crc32fast::hash(raw);
+    if envelope.header.crc32 != crc {
+        return Err(format!("crc32 不匹配（头部 {:#010x}，实际 {:#010x}）", envelope.header.crc32, crc));
+    }
+    let payload = serde_json::from_str(envelope.payload.get()).map_err(|error| format!("payload 解析失败: {error}"))?;
+    Ok((payload, envelope.header.schema_version))
+}
+
+fn finish_typed<T>(
+    pair: &SlotPair,
+    payload: T,
+    version: u32,
+    current_schema: u32,
+    source: SlotSource,
+    mut notes: Vec<StoreNote>,
+) -> Result<TypedReadOutcome<T>, StoreError> {
+    if version > current_schema {
+        return Err(StoreError::SchemaTooNew { path: pair.primary().to_path_buf(), found: version, supported: current_schema });
+    }
+    if version < current_schema {
+        notes.push(StoreNote::Migrated { from: version, to: current_schema });
+    }
+    Ok(TypedReadOutcome { payload: Some(payload), source, schema_version: current_schema, notes })
 }
 
 fn finish(
@@ -478,6 +579,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[derive(Debug, Deserialize, PartialEq, Serialize)]
+    struct TypedPayload {
+        value: u32,
+    }
+
     fn pair(dir: &Path) -> SlotPair {
         SlotPair::for_base(&dir.join("car"))
     }
@@ -499,6 +605,40 @@ mod tests {
         assert_eq!(outcome.payload, Some(payload));
         assert_eq!(outcome.source, SlotSource::Primary);
         assert!(outcome.notes.is_empty());
+    }
+
+    #[test]
+    fn typed_load_deserializes_directly_and_recovers_from_a_bad_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = pair(dir.path());
+        save(&slots, SCHEMA_VERSION, &TypedPayload { value: 42 }).unwrap();
+
+        let outcome = load_typed::<TypedPayload>(&slots, SCHEMA_VERSION).unwrap();
+        assert_eq!(outcome.payload, Some(TypedPayload { value: 42 }));
+        assert_eq!(outcome.source, SlotSource::Primary);
+
+        // A valid envelope with the wrong typed payload must use the intact backup slot.
+        std::fs::write(slots.primary(), envelope_bytes(br#"{"other":7}"#, SCHEMA_VERSION)).unwrap();
+        let recovered = load_typed::<TypedPayload>(&slots, SCHEMA_VERSION).unwrap();
+        assert_eq!(recovered.payload, Some(TypedPayload { value: 42 }));
+        assert_eq!(recovered.source, SlotSource::Backup);
+        assert!(recovered.notes.contains(&StoreNote::RecoveredFromBackup));
+        assert!(recovered.notes.iter().any(|note| matches!(note, StoreNote::PrimaryCorrupt(_))));
+    }
+
+    #[test]
+    fn typed_load_preserves_schema_version_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = pair(dir.path());
+        std::fs::write(slots.primary(), envelope_bytes(br#"{"value":7}"#, 0)).unwrap();
+        let older = load_typed::<TypedPayload>(&slots, SCHEMA_VERSION).unwrap();
+        assert_eq!(older.schema_version, SCHEMA_VERSION);
+        assert!(older.notes.contains(&StoreNote::Migrated { from: 0, to: SCHEMA_VERSION }));
+
+        std::fs::write(slots.primary(), envelope_bytes(br#"{"value":7}"#, SCHEMA_VERSION + 1)).unwrap();
+        let error = load_typed::<TypedPayload>(&slots, SCHEMA_VERSION).unwrap_err();
+        assert!(matches!(error, StoreError::SchemaTooNew { found, supported, .. }
+            if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION));
     }
 
     #[test]

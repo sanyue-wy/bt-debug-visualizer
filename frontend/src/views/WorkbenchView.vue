@@ -7,10 +7,11 @@
  * types and safety preconditions. There is deliberately no model name (e.g.
  * `example_car_warman39`) hard-coded anywhere.
  */
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useDevice } from '../stores/device'
 import LiveChart from '../components/LiveChart.vue'
 import { uiMotorNum } from '../utils/ids'
+import { RECORDED_REPLAY_DISABLED_REASON } from '../utils/command-safety'
 import {
   CAP_CHASSIS_DIFF,
   CAP_CHASSIS_MECANUM,
@@ -155,7 +156,10 @@ const distToWire = (v: number) => (distUnit.value === 'cm' ? v * 10 : v)
  * deg/s. Both are therefore entered separately — a single "distance/speed" box would send a
  * distance as a turn angle, and the firmware answers `Accepted` either way.
  */
-const chassis = reactive({ distance: 200, angle: 90, lineSpeed: 100, turnSpeed: 45, timeoutMs: 1000 })
+const chassis = reactive({ distance: distUnit.value === 'cm' ? 20 : 200, angle: 90, lineSpeed: 100, turnSpeed: 45, timeoutMs: 1000 })
+watch(distUnit, (unit, previous) => {
+  if (unit !== previous) chassis.distance *= unit === 'cm' ? 0.1 : 10
+})
 /** Chassis buttons are mutually exclusive and stay greyed until the previous action acked. */
 const chassisPending = ref(false)
 const chassisLock = computed(() => !chassisSupported.value || !dev.connected || chassisPending.value)
@@ -182,6 +186,12 @@ const chassisModeEnabled = (mode: number) => {
 }
 
 async function chassisMove(mode: number) {
+  if (mode === 0) {
+    if (chassisSupported.value && dev.connected) {
+      await dev.chassisMove({ mode: 0, value: 0, speed: 0, timeoutMs: 0 })
+    }
+    return
+  }
   if (chassisLock.value || !chassisModeEnabled(mode)) return
   chassisPending.value = true
   const step = {
@@ -192,8 +202,14 @@ async function chassisMove(mode: number) {
   }
   try {
     const out = await dev.chassisMove(step)
-    // Only a step the device accepted is worth replaying.
-    if (recording.value && out && out.ok) steps.value.push({ ...step })
+    // Record protocol-accepted steps only; acceptance does not prove physical motion or stop.
+    if (recording.value && out?.ok && !out.unconfirmed) {
+      if (steps.value.length < MAX_MOTION_STEPS) steps.value.push({ ...step })
+      if (steps.value.length >= MAX_MOTION_STEPS) {
+        recording.value = false
+        dev.toast('info', '运动录制已停止', `已达到 ${MAX_MOTION_STEPS} 步上限。删除或清空部分步骤后可继续录制。`)
+      }
+    }
   } finally {
     chassisPending.value = false
   }
@@ -210,8 +226,12 @@ interface MotionStep {
 }
 const recording = ref(false)
 const steps = ref<MotionStep[]>([])
-const playing = ref(false)
-const playIndex = ref(-1)
+const MAX_MOTION_STEPS = 1000
+let workbenchActive = true
+onBeforeUnmount(() => {
+  workbenchActive = false
+  dev.cancelConfirmFor(['回放已录制运动', '显式复位急停', '显式设置升降坐标零点'])
+})
 
 /** Latest numeric sample of a series (null when nothing has arrived yet). */
 function numOf(id: string): number | null {
@@ -246,49 +266,17 @@ const trace = computed(() => {
 
 const modeName = (mode: number) => (mode === 0 ? '停止' : mode === 1 ? '前后' : mode === 2 ? '原地转' : '横移')
 
-/** Wait until the chassis stops moving (odometry stable) or the step's own ceiling elapses. */
-async function waitSettled(maxMs: number) {
-  const t0 = performance.now()
-  let last: { x: number | null; y: number | null; yaw: number | null } | null = null
-  let lastChange = performance.now()
-  while (performance.now() - t0 < maxMs) {
-    await new Promise((r) => setTimeout(r, 100))
-    const cur = { x: numOf('odom_x_mm'), y: numOf('odom_y_mm'), yaw: numOf('yaw_deg') }
-    if (cur.x == null || cur.y == null) continue
-    if (
-      last && last.x != null && last.y != null &&
-      Math.abs(cur.x - last.x) < 0.5 &&
-      Math.abs(cur.y - last.y) < 0.5 &&
-      Math.abs((cur.yaw ?? 0) - (last.yaw ?? 0)) < 0.5
-    ) {
-      if (performance.now() - lastChange > 400) return
-    } else {
-      lastChange = performance.now()
-    }
-    last = cur
-  }
-}
-
 function clearSteps() {
   steps.value = []
 }
 
-async function playSteps() {
-  if (playing.value || !steps.value.length) return
-  playing.value = true
-  try {
-    for (let i = 0; i < steps.value.length; i++) {
-      playIndex.value = i
-      const st = steps.value[i]
-      const out = await dev.chassisMove({ ...st })
-      if (!out || !out.ok) break
-      // Not a blind sleep: the next step waits for the odometry to stop changing.
-      await waitSettled(Math.max(4000, st.timeoutMs + 3000))
-    }
-  } finally {
-    playing.value = false
-    playIndex.value = -1
-  }
+/**
+ * Hard-disabled in this build, including direct/programmatic invocation. Physical stop is
+ * unverified; protocol reports and operator approval cannot unlock replay. Keep no executable
+ * sequence, confirmation, timers or motion calls here, and no runtime override to re-enable it.
+ */
+function playSteps() {
+  dev.toast('info', '运动回放已禁用', RECORDED_REPLAY_DISABLED_REASON)
 }
 
 /* ── lift manual control (0x32: mode 2 = position mm, mode 0 = stop) ───────────────────── */
@@ -367,12 +355,11 @@ const estopResetting = ref(false)
 async function clearEstopLatch() {
   estopResetting.value = true
   try {
-    const out = await dev.writeParam('ESTOP_RESET', 1)
-    if (!out) return
-    await dev.readParam('ESTOP_RESET', true)
-    // The device cleared the latch; retire the red bar too. A dismissed bar is not a reset —
-    // only this explicit write (or a new device fault) changes the latch state.
-    dev.dismissEstop()
+    const out = await dev.writeParam('ESTOP_RESET', 1, () => workbenchActive)
+    if (!out || out.result !== 'applied') return
+    const latch = await dev.readParam('ESTOP_RESET', true)
+    // ACK alone is not evidence that the latch cleared; never hide the warning on rejection.
+    if (latch === 0 && dev.state !== 'fault') dev.dismissEstop()
   } finally {
     estopResetting.value = false
   }
@@ -382,9 +369,9 @@ async function liftSetZero() {
   if (liftLock.value) return
   liftPending.value = true
   try {
-    await dev.writeParam('LIFT_ZERO', 1)
-    // The firmware clears it back to 0 after applying; read it once to confirm.
-    await dev.readParam('LIFT_ZERO', true)
+    const out = await dev.writeParam('LIFT_ZERO', 1, () => workbenchActive)
+    // A neutral pulse value is not a physical calibration-completion report.
+    if (out?.result === 'applied') await dev.readParam('LIFT_ZERO', true)
   } finally {
     liftPending.value = false
   }
@@ -632,8 +619,8 @@ onMounted(() => {
         <p v-if="!chassisSupported" class="notice">未协商到底盘能力位（CAP_CHASSIS_DIFF / CAP_CHASSIS_MECANUM），底盘按钮不可用。</p>
         <p v-if="estopResetSupported" class="notice">
           急停（<code>0x02/0x08</code>）与故障锁存（<code>0x10–0x12</code>）期间，运动指令会回
-          <code>4 (State)</code>；先点「复位急停」再发指令。软超时（<code>0x07</code>）只停车、不锁存，
-          不需要复位。
+          <code>4 (State)</code>；排除故障后显式「复位急停」。通信保护（<code>0x07</code>）与动作软超时（<code>0x09</code>）不锁存，
+          不需要复位，但这些上报不证明物理停车，也不会自动恢复运动。State / Busy 也可能是反馈未就绪或参数提交恢复，须等待并人工确认。
           <button class="btn" :disabled="estopResetting" @click="clearEstopLatch(); blurEv($event)">
             {{ estopResetting ? '复位中…' : '复位急停' }}
           </button>
@@ -643,10 +630,10 @@ onMounted(() => {
           <label>直行速度 <input class="num" type="number" step="10" v-model.number="chassis.lineSpeed" /> mm/s<template v-if="maxSpeed">（≤ {{ maxSpeed }}）</template></label>
           <label>转向角度 <input class="num" type="number" step="15" v-model.number="chassis.angle" /> deg<template v-if="maxTurnDeg">（≤ {{ maxTurnDeg }}）</template></label>
           <label>转向速度 <input class="num" type="number" step="5" v-model.number="chassis.turnSpeed" /> deg/s<template v-if="rotateSpeed">（≤ {{ rotateSpeed.max }}）</template></label>
-          <label>超时 <input class="num" type="number" min="0" step="100" v-model.number="chassis.timeoutMs" /> ms<template v-if="chassis.timeoutMs < 1">（0 = 不设端口 deadline，运动层默认 15 s；不是不限时）</template></label>
+          <label>超时 <input class="num" type="number" min="0" step="100" v-model.number="chassis.timeoutMs" /> ms<template v-if="chassis.timeoutMs < 1">（0 = 固件按距离 / 速度自动估时；仍可能上报软超时，但不证明物理停车；保护与看门狗不关闭）</template></label>
         </div>
         <div class="chassis-btns">
-          <button class="btn danger" :disabled="chassisLock" @click="onChassis(0, $event)">停止</button>
+          <button class="btn danger" :disabled="!chassisSupported || !dev.connected" @click="onChassis(0, $event)">停止</button>
           <button class="btn" :disabled="chassisLock || !chassisModeEnabled(1)" @click="onChassis(1, $event)">前后 {{ chassis.distance }}{{ distUnit }}</button>
           <button class="btn" :disabled="chassisLock || !chassisModeEnabled(2)" @click="onChassis(2, $event)">原地转 {{ chassis.angle }}°</button>
           <button class="btn" :disabled="chassisLock || !chassisModeEnabled(3)" @click="onChassis(3, $event)">横移</button>
@@ -664,15 +651,16 @@ onMounted(() => {
     <section class="panel">
       <header class="ph">
         <h3>运动录制 / 回放</h3>
-        <span class="mini">每次成功的整车指令记一步；回放按顺序重发，用里程计判断到位（不盲等时间）</span>
+        <span class="mini">保留录制；本构建禁用自动回放，协议终态不能证明物理停车</span>
       </header>
       <div class="body">
+        <p class="banner warn" role="alert">{{ RECORDED_REPLAY_DISABLED_REASON }}</p>
         <div class="chassis-btns">
-          <label class="chk"><input type="checkbox" v-model="recording" /> 录制</label>
-          <button class="btn primary" :disabled="playing || !steps.length || chassisLock" @click="playSteps(); blurEv($event)">
-            {{ playing ? `回放中 ${playIndex + 1}/${steps.length}` : `回放 ${steps.length} 步` }}
+          <label class="chk"><input type="checkbox" v-model="recording" :disabled="steps.length >= MAX_MOTION_STEPS" /> 录制</label>
+          <button class="btn primary" disabled :title="RECORDED_REPLAY_DISABLED_REASON" @click="playSteps(); blurEv($event)">
+            回放已禁用（{{ steps.length }} 步）
           </button>
-          <button class="btn" :disabled="playing || !steps.length" @click="clearSteps(); blurEv($event)">清空</button>
+          <button class="btn" :disabled="!steps.length" @click="clearSteps(); blurEv($event)">清空</button>
           <span class="mini">
             里程计 x {{ odom.x != null ? odom.x.toFixed(1) : '—' }} ·
             y {{ odom.y != null ? odom.y.toFixed(1) : '—' }} ·
@@ -680,12 +668,12 @@ onMounted(() => {
           </span>
         </div>
         <ol v-if="steps.length" class="steps">
-          <li v-for="(s, i) in steps" :key="i" :class="{ on: i === playIndex }">
+          <li v-for="(s, i) in steps" :key="i">
             <span class="mono">{{ i + 1 }}.</span>
             {{ modeName(s.mode) }}
             <span class="mono">{{ s.value.toFixed(0) }}{{ s.mode === 2 ? '°' : 'mm' }}</span>
             @ <span class="mono">{{ s.speed }}</span> {{ s.mode === 2 ? 'deg/s' : 'mm/s' }}
-            <button class="mini-btn" :disabled="playing" @click="steps.splice(i, 1)">✕</button>
+            <button class="mini-btn" @click="steps.splice(i, 1)">✕</button>
           </li>
         </ol>
         <p v-else class="mini">还没有录制。勾上「录制」，再到「整车」里点一次动作就会记一步。</p>

@@ -11,7 +11,7 @@
 //! - only a fully applied group whose readback matches bumps the parameter-set version.
 
 use crate::assoc::{CallReport, Client, ClientError, RequestClass, RetryPolicy};
-use crate::paramset::{ChangeEntry, ChangeResult, ParamSet};
+use crate::paramset::{is_trigger_param, ChangeEntry, ChangeResult, ParamSet};
 use device::DeviceState;
 use gate::Gate;
 use pdef::{Access, ActiveProfile, DType, LimitRange, ModelTable, ParamMeta, TelemetryFieldKind};
@@ -46,11 +46,12 @@ pub const ESTOP_RETRY_MS: u64 = 100;
 pub const ESTOP_MAX_ATTEMPTS: u8 = 5;
 /// v1.3 `CMD_PING` keepalive cadence when the car is idle (appendix A v1.3 §2 says 2000 ms).
 ///
-/// Tightened to **1000 ms** against the firmware: `Example_Car` runs a 1500 ms command-gap
-/// watchdog that stops the car when no valid frame arrives. At 2000 ms the device stopped itself
-/// between commands (observed as `reason 0x07 通信超时保护停车` every ~1.5 s), and a motion command
-/// could be cut short. The cadence stays well above the 400 ms motion rate and below the watchdog.
-pub const PING_INTERVAL_IDLE_MS: u32 = 1000;
+/// Tightened to **700 ms** against the firmware: `Example_Car` runs a 1500 ms command-gap
+/// watchdog that stops the car when no valid frame arrives. At 1000 ms a single lost PING left a
+/// 2000 ms gap and the device stopped itself (`reason 0x07 通信超时保护停车`) between commands. At
+/// 700 ms one lost PING still leaves only 1400 ms, inside the 1500 ms window, while the cadence
+/// stays above the 400 ms motion rate and does not weaken the stop deadline.
+pub const PING_INTERVAL_IDLE_MS: u32 = 700;
 /// v1.3 `CMD_PING` keepalive cadence while an action is moving (appendix A v1.3 §2).
 pub const PING_INTERVAL_MOTION_MS: u32 = 400;
 /// One `CMD_PING` round-trip budget; a missing pong only skips that RTT sample.
@@ -70,7 +71,7 @@ pub const TELEM_CH_SERVO: u8 = 0x12; // 舵机/升降 servo_cur_deg
 /// *reads* [`Keepalive::last_rtt_ms`]; it never touches the schedule.
 #[derive(Debug, Clone, Default)]
 pub struct Keepalive {
-    /// `true` while a non-stop motion action is in flight → 400 ms cadence, else 2000 ms.
+    /// `true` while a non-stop motion action is in flight → 400 ms cadence, else 700 ms.
     pub motion: bool,
     /// Pure `PING` round trip of the most recent answered keepalive.
     pub last_rtt_ms: Option<u64>,
@@ -82,7 +83,7 @@ impl Keepalive {
         Self::default()
     }
 
-    /// Current cadence: idle 2000 ms, motion 400 ms.
+    /// Current cadence: idle 700 ms, motion 400 ms.
     pub fn interval_ms(&self) -> u32 {
         if self.motion {
             PING_INTERVAL_MOTION_MS
@@ -104,10 +105,9 @@ impl Keepalive {
 
     /// Switch cadence and, when *entering* motion, re-arm the schedule with the motion period.
     ///
-    /// The pending deadline was computed with the idle 2000 ms period, which is longer than the
-    /// firmware's 1500 ms command-gap watchdog: a motion burst shorter than 2 s would be stopped
-    /// by the device before the first keepalive PING ever goes out (observed as
-    /// `reason 0x07 通信超时保护停车` during autotune steps).
+    /// The pending deadline was computed with the idle period; at 700 ms it is still shorter than
+    /// the firmware's 1500 ms command-gap watchdog, so a short motion burst cannot be stopped
+    /// before the first keepalive PING goes out.
     pub fn set_motion_at(&mut self, active: bool, now: Instant) {
         let entering = active && !self.motion;
         self.motion = active;
@@ -218,6 +218,7 @@ pub struct WriteOutcome {
     /// Value now believed to be on the device (readback when available).
     pub device_value: Option<f64>,
     pub readback: Option<f64>,
+    /// Readback matched, or an ACK-only pulse was accepted (readback is None; not completion).
     pub readback_ok: bool,
     pub result: ChangeResult,
     pub code: Option<u16>,
@@ -604,7 +605,16 @@ impl Session {
 
     fn decode_value(&mut self, id: &str, value: Value) -> f64 {
         let raw = value.as_f64();
-        self.values.insert(id.to_string(), raw);
+        if is_trigger_param(id) {
+            // A sampled pulse level is not a reusable parameter target. Old retained values
+            // are unsafe too, including when a device reports an activated latch by LIST.
+            self.values.remove(id);
+            if let Some(pset) = self.pset.as_mut() {
+                pset.values.remove(id);
+            }
+        } else {
+            self.values.insert(id.to_string(), raw);
+        }
         self.check_upstream(id, raw);
         raw
     }
@@ -786,7 +796,8 @@ impl Session {
         Ok(())
     }
 
-    /// Single write: validate → SET → readback → record. Local value follows the readback.
+    /// Single write: validate → SET → readback → record. Known pulses are ACK-only actions:
+    /// never retry or retain them, and an ACK does not establish physical completion.
     pub async fn write_param<F1, F2>(
         &mut self,
         id: &str,
@@ -805,15 +816,43 @@ impl Session {
         let encoded = Value::from_f64_for_type(wire, value)
             .map_err(|e| OpsError::param(errors::ILLEGAL_VALUE, id, e.to_string()))?;
         let pid = ParamId::new(id).map_err(protocol_error)?;
+        let trigger = is_trigger_param(id);
+        if trigger {
+            // A previous host may have retained an activated pulse. It is neither a target
+            // to restore nor evidence that this invocation ran.
+            self.values.remove(id);
+            if let Some(pset) = self.pset.as_mut() {
+                pset.values.remove(id);
+            }
+        }
         let previous = self.pset.as_ref().and_then(|p| p.value(id)).or_else(|| self.values.get(id).copied());
 
-        let response = self
-            .client
-            .call(CMD_SET, encode_set(&pid, encoded), RequestClass::Write, &mut *send)
-            .await;
+        let response = if trigger {
+            // Like motion, a lost ACK must never replay a side effect, even when HELLO
+            // advertises generic action de-duplication. Retain the configured ACK timeout.
+            let policy = RetryPolicy { max_attempts: 1, ..self.client.policy() };
+            self.client
+                .call_with_policy(CMD_SET, encode_set(&pid, encoded), RequestClass::Action, policy, &mut *send)
+                .await
+                .result
+        } else {
+            self.client.call(CMD_SET, encode_set(&pid, encoded), RequestClass::Write, &mut *send).await
+        };
 
         let mut outcome = match response {
             Ok(frame) => match frame.result.unwrap_or(ResultCode::Busy) {
+                ResultCode::Accepted if trigger => WriteOutcome {
+                    param_id: id.to_string(),
+                    requested: value,
+                    previous,
+                    device_value: None,
+                    readback: None,
+                    readback_ok: true,
+                    result: ChangeResult::Applied,
+                    code: None,
+                    message: "设备已接收触发请求（仅 ACK，不表示复位/对零已完成）；请检查设备状态".into(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                },
                 ResultCode::Accepted => {
                     let readback = self.read_param(id, read_send).await.ok();
                     let readback_ok = readback.map(|r| same_value(meta.dtype, value, r)).unwrap_or(false);
@@ -859,14 +898,18 @@ impl Session {
                 readback_ok: false,
                 result: ChangeResult::Timeout,
                 code: e.error_code(),
-                message: e.to_string(),
+                message: if trigger && matches!(e, ClientError::Timeout { .. } | ClientError::OutcomeUnknown { .. }) {
+                    "触发请求应答超时，执行结果未知；未自动重试，请检查设备状态后再操作".into()
+                } else {
+                    e.to_string()
+                },
                 elapsed_ms: started.elapsed().as_millis() as u64,
             },
         };
         outcome.elapsed_ms = started.elapsed().as_millis() as u64;
 
-        // Local parameter set follows the device: only a matching readback updates it.
-        if outcome.readback_ok {
+        // Only retained values follow readback; a pulse lives in the audit log, not values.
+        if !trigger && outcome.readback_ok {
             if let Some(pset) = self.pset.as_mut() {
                 pset.set_value(&meta, outcome.readback.unwrap_or(value), now_ms());
             }
@@ -878,7 +921,8 @@ impl Session {
                 param = id,
                 requested = value,
                 readback = outcome.readback,
-                "write not applied"
+                message = %outcome.message,
+                "write not confirmed"
             );
         }
         if let Some(pset) = self.pset.as_mut() {
@@ -895,8 +939,9 @@ impl Session {
         Ok(outcome)
     }
 
-    /// Group download (AC-14, R25): ≤16 items, stop at the first failure, never resend the
-    /// successful prefix; bump the version only when everything applied and read back equal.
+    /// Group download (AC-14, R25): ≤16 retained values; known pulses are always omitted.
+    /// Stop at the first failure, never resend the successful prefix; bump the version only
+    /// when a nonempty retained group applied and read back equal.
     pub async fn write_group<F1, F2>(
         &mut self,
         group: &str,
@@ -908,13 +953,14 @@ impl Session {
         F1: FnMut(&[u8]) -> Result<(), String>,
         F2: FnMut(&[u8]) -> Result<(), String>,
     {
-        if values.len() > MAX_BATCH {
+        let ordered = self.table_order(values);
+        if ordered.len() > MAX_BATCH {
             return Err(OpsError::new(
                 errors::DOWNSTREAM_OUT_OF_RANGE,
-                format!("一次最多下发 {MAX_BATCH} 项，当前 {} 项", values.len()),
+                format!("一次最多下发 {MAX_BATCH} 项，当前 {} 项", ordered.len()),
             ));
         }
-        if values.len() > 1 {
+        if ordered.len() > 1 {
             if let Some(pset) = self.pset.as_ref() {
                 if !pset.may_download_group(self.device_pset_ver) {
                     return Err(OpsError::new(
@@ -928,7 +974,6 @@ impl Session {
             }
         }
         let started = Instant::now();
-        let ordered = self.table_order(values);
         let mut items = Vec::new();
         let mut stopped_at = None;
         for (id, value) in &ordered {
@@ -1304,7 +1349,7 @@ impl Session {
             .map_err(motion_refused)
     }
 
-    /// A successful motion action arms the 400 ms PING cadence; a stop/estop returns to 2000 ms.
+    /// A successful motion action arms the 400 ms PING cadence; a stop/estop returns to 700 ms.
     fn note_motion(&mut self, active: bool) {
         self.keepalive.set_motion_at(active, Instant::now());
     }
@@ -1569,16 +1614,17 @@ impl Session {
         parse_set_response(frame)
     }
 
-    /// Order a batch by the table's declaration order (unknown ids last, alphabetically).
+    /// Order reusable batch values by table declaration (unknown ids last, alphabetically).
+    /// Exclude known pulses even from legacy/imported maps and tables missing those rows.
     fn table_order(&self, values: &BTreeMap<String, f64>) -> Vec<(String, f64)> {
         let mut out = Vec::with_capacity(values.len());
-        for p in &self.table.params {
+        for p in self.table.params.iter().filter(|p| !is_trigger_param(&p.id)) {
             if let Some(v) = values.get(&p.id) {
                 out.push((p.id.clone(), *v));
             }
         }
         for (id, v) in values {
-            if !self.table.params.iter().any(|p| &p.id == id) {
+            if !is_trigger_param(id) && !self.table.params.iter().any(|p| &p.id == id) {
                 out.push((id.clone(), *v));
             }
         }

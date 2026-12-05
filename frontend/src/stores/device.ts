@@ -1,5 +1,6 @@
 import { computed, reactive, ref } from 'vue'
 import { defineStore } from 'pinia'
+import { isTriggerParam, pulseApprovalStillValid, reusableValues, type PulseContext } from '../utils/command-safety'
 import { close, connect, isOpen, onEvent, request } from '../api/ws'
 import {
   CAP_CHASSIS_DIFF,
@@ -67,6 +68,8 @@ const MAX_POINTS = 2400
 /** Ring trim granularity: keeps the buffer between MAX_POINTS and MAX_POINTS + TRIM_CHUNK. */
 const TRIM_CHUNK = 600
 const MAX_EVENTS = 600
+const MAX_SERIES = 64
+const MAX_TOASTS = 8
 
 export const useDevice = defineStore('device', () => {
   const wsOpen = ref(false)
@@ -93,8 +96,8 @@ export const useDevice = defineStore('device', () => {
   const ports = ref<PortInfo[]>([])
   const bleDevices = ref<BleDeviceInfo[]>([])
   const bleScanning = ref(false)
-  /** R24: default is no down-sampling; LTTB is an opt-in to keep the redraw rate up. */
-  const downsample = ref(localStorage.getItem('btdv-downsample') === '1')
+  /** R24: down-sampling is on by default, while an explicit local choice takes precedence. */
+  const downsample = ref(localStorage.getItem('btdv-downsample') !== '0')
   function setDownsample(on: boolean) {
     downsample.value = on
     localStorage.setItem('btdv-downsample', on ? '1' : '0')
@@ -115,6 +118,7 @@ export const useDevice = defineStore('device', () => {
     danger: boolean
   } | null>(null)
   let confirmResolve: ((ok: boolean) => void) | null = null
+  let confirmSafety = 0
 
   const theme = ref(localStorage.getItem('btdv-theme') ?? 'light')
   const accent = ref(localStorage.getItem('btdv-accent') ?? 'cyan')
@@ -132,6 +136,9 @@ export const useDevice = defineStore('device', () => {
   /** v1.3 `telemetry_meta` channels (Profile wins over the sealed `<model>.json` table). */
   const telemetryMetaV13 = ref<TelemetryMetaChannel[]>([])
   const lastAction = ref<ActionView | null>(null)
+  const motionReports = ref<{ serial: number; state: number; reason: number }[]>([])
+  // Monotonic across reconnects: stale playback must never resume after a safety stop.
+  const safetyGeneration = ref(0)
   const latency = ref<LatencyView & { cmd: number }>({
     cmd: 0,
     pingRttMs: null,
@@ -204,14 +211,31 @@ export const useDevice = defineStore('device', () => {
   }
 
   let toastId = 0
+  const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
   function toast(kind: Toast['kind'], text: string, detail?: string) {
     // Auto-reconnect retries can report the same failure every few seconds; keep one.
     if (toasts.value.some((t) => t.kind === kind && t.text === text && t.detail === detail)) return
     const id = ++toastId
     toasts.value.push({ id, kind, text, detail })
-    setTimeout(() => {
+    while (toasts.value.length > MAX_TOASTS) {
+      const removed = toasts.value.shift()
+      if (!removed) break
+      const timer = toastTimers.get(removed.id)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        toastTimers.delete(removed.id)
+      }
+    }
+    const timer = setTimeout(() => {
+      toastTimers.delete(id)
       toasts.value = toasts.value.filter((t) => t.id !== id)
     }, kind === 'err' ? 6500 : 3500)
+    toastTimers.set(id, timer)
+  }
+
+  function clearToastTimers() {
+    for (const timer of toastTimers.values()) clearTimeout(timer)
+    toastTimers.clear()
   }
 
   function pushEvent(ev: LogEvent) {
@@ -245,9 +269,13 @@ export const useDevice = defineStore('device', () => {
   function appendSample(id: string, value: number, illegalFlag: boolean, tickMs: number) {
     let s = series[id]
     if (!s) {
+      if (channels.value.length >= MAX_SERIES) {
+        const oldest = channels.value.shift()
+        if (oldest) delete series[oldest]
+      }
       s = reactive({ t: [], v: [], illegal: [] }) as ChannelSeries
       series[id] = s
-      if (!channels.value.includes(id)) channels.value.push(id)
+      channels.value.push(id)
     }
     const t = tickMs / 1000
     if (s.t.length && t < s.t[s.t.length - 1]) {
@@ -293,6 +321,9 @@ export const useDevice = defineStore('device', () => {
       case 'state_reason':
         // Reason codes are display data, not error codes (appendix A v1.2 §5.2.1).
         stateReason.value = { code: ev.reason, label: ev.label }
+        motionReports.value.push({ serial: (motionReports.value[motionReports.value.length - 1]?.serial ?? 0) + 1, state: ev.state, reason: ev.reason })
+        if (motionReports.value.length > 64) motionReports.value.splice(0, motionReports.value.length - 64)
+        if (ev.reason !== 0) safetyGeneration.value++
         pushEvent({ t: Date.now(), type: 'state', text: `状态 ${ev.state} · ${ev.label}` })
         break
       case 'ws_open':
@@ -300,11 +331,15 @@ export const useDevice = defineStore('device', () => {
         void bootstrap()
         break
       case 'ws_close':
+        safetyGeneration.value++
         wsOpen.value = false
         break
       case 'link':
         pushEvent({ t: Date.now(), type: 'link', text: ev.connected ? `链路已连接：${ev.name}` : '链路已断开' })
-        if (!ev.connected) stateReason.value = null
+        if (!ev.connected) {
+          safetyGeneration.value++
+          stateReason.value = null
+        }
         // v1.3 transport identity — display verbatim, never guess.
         if (ev.linkType !== undefined) linkType.value = ev.linkType
         if (ev.linkName !== undefined) linkName.value = ev.linkName
@@ -316,6 +351,7 @@ export const useDevice = defineStore('device', () => {
         if (ev.connected) void loadProfile()
         break
       case 'device_state':
+        if (ev.state === 'fault' || ev.state === 'disconnected') safetyGeneration.value++
         pushEvent({ t: Date.now(), type: 'state', text: `设备状态：${ev.label}` })
         if (status.value) {
           status.value.state = ev.state
@@ -370,11 +406,12 @@ export const useDevice = defineStore('device', () => {
         pushEvent({
           t: Date.now(),
           type: 'transaction',
-          text: `${ev.paramId} = ${ev.requested} → ${ev.applied ? '已生效' : ev.message}`,
+          text: `${ev.paramId} = ${ev.requested} → ${ev.applied ? (isTriggerParam(ev.paramId) ? '命令已接受（非物理完成）' : '期望值回读一致') : ev.message}`,
           code: ev.code,
         })
-        if (ev.applied) toast('ok', `${ev.paramId} 已下发，回读 ${ev.readback ?? '—'}`)
-        else toast('err', `${ev.paramId} 未生效`, ev.message)
+        if (ev.applied) {
+          toast('ok', isTriggerParam(ev.paramId) ? `${ev.paramId} 命令已接受` : `${ev.paramId} 期望值回读 ${ev.readback ?? '—'}`, ev.message)
+        } else toast('err', `${ev.paramId} 未确认或被拒绝`, ev.message)
         break
       case 'batch':
         lastBatch.value = {
@@ -416,12 +453,13 @@ export const useDevice = defineStore('device', () => {
         // Any `0x31..0x34` final result, including a device-side estop the UI did not send.
         const a = ev as ActionView & { type: 'action' }
         lastAction.value = a
+        if (a.ok && (a.cmd === CMD_MOTOR_CTRL || a.cmd === CMD_CHASSIS_MOVE) && a.mode === 0) safetyGeneration.value++
         const label = `0x${a.cmd.toString(16).padStart(2, '0')}`
         if (a.unconfirmed) {
           // Non-idempotent timeout: report "may have executed", never "failed".
           pushEvent({ t: Date.now(), type: 'action', text: `${label} 未确认，可能已执行`, code: a.result })
         } else if (a.ok) {
-          pushEvent({ t: Date.now(), type: 'action', text: `${label} 已完成`, code: 0 })
+          pushEvent({ t: Date.now(), type: 'action', text: `${label} 已接受（ACK，不代表动作完成）`, code: 0 })
         } else {
           pushEvent({ t: Date.now(), type: 'action', text: `${label} 被拒绝`, code: a.result })
         }
@@ -437,6 +475,7 @@ export const useDevice = defineStore('device', () => {
         }
         break
       case 'estop':
+        safetyGeneration.value++
         // Only latched stops reach this event (soft 0x07 is filtered by the host). A fault
         // (0x10..0x12) is a latch too, but the bar must not call it a plain estop.
         estop.value = { source: ev.source, reason: ev.reason, reasonLabel: ev.reasonLabel, atMs: Date.now() }
@@ -508,6 +547,10 @@ export const useDevice = defineStore('device', () => {
   }
 
   async function withBusy<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+    if (busy.value) {
+      toast('info', '已有参数操作进行中', '等待本次操作完成后再人工发起；不会排队重放。')
+      return null
+    }
     busy.value = label
     try {
       return await fn()
@@ -516,7 +559,48 @@ export const useDevice = defineStore('device', () => {
     }
   }
 
-  async function writeParam(id: string, value: number): Promise<WriteOutcome | null> {
+  async function writeParam(
+    id: string,
+    value: number,
+    stillActive: () => boolean = () => true,
+  ): Promise<WriteOutcome | null> {
+    if (isTriggerParam(id)) {
+      if (!stillActive() || !connected.value || busy.value || (id === 'LIFT_ZERO' && state.value !== 'idle')) {
+        toast('err', `${id} 未发送`, '需要当前页面和设备在线、无其他参数操作；LIFT_ZERO 还要求设备处于空闲。')
+        return null
+      }
+      const pulseContext: PulseContext = {
+        generation: safetyGeneration.value,
+        uid: uid.value,
+        connected: connected.value,
+        busy: !!busy.value,
+        state: state.value,
+        active: stillActive(),
+      }
+      const confirmed = await askConfirm({
+        title: id === 'ESTOP_RESET' ? '显式复位急停 / 故障锁存' : '显式设置升降坐标零点',
+        lines: [
+          { label: '命令', value: `${id} = ${value}` },
+          { label: '确认', value: id === 'ESTOP_RESET' ? '请先排除故障并确认现场安全；不会自动恢复之前的运动。' : '将当前位置作为零点；请先确认机械位置安全。' },
+        ],
+        okText: '确认执行一次',
+        danger: true,
+      })
+      if (!confirmed) return null
+      const currentPulseContext: PulseContext = {
+        generation: safetyGeneration.value,
+        uid: uid.value,
+        connected: connected.value,
+        busy: !!busy.value,
+        state: state.value,
+        active: stillActive(),
+      }
+      if (!pulseApprovalStillValid(id, pulseContext, currentPulseContext)) {
+        toast('err', `${id} 已取消`, '确认期间设备或安全状态已变化；请重新检查后再发起。')
+        return null
+      }
+      safetyGeneration.value++
+    }
     return withBusy(`write:${id}`, async () => {
       const r = await request<WriteOutcome>('param.write', { id, value }, 5000)
       if (!r.ok) {
@@ -530,7 +614,7 @@ export const useDevice = defineStore('device', () => {
 
   async function writeGroup(group: string, valuesToWrite: Record<string, number>): Promise<BatchOutcome | null> {
     return withBusy(`group:${group}`, async () => {
-      const r = await request<BatchOutcome>('param.write_group', { group, values: valuesToWrite }, 60_000)
+      const r = await request<BatchOutcome>('param.write_group', { group, values: reusableValues(valuesToWrite) }, 60_000)
       if (!r.ok) {
         toast('err', `${group} 下发失败`, errText(r.error))
         return null
@@ -809,6 +893,9 @@ export const useDevice = defineStore('device', () => {
     okText?: string
     danger?: boolean
   }): Promise<boolean> {
+    // A second dialog must not replace the first command's unresolved confirmation.
+    if (confirmState.value) return Promise.resolve(false)
+    confirmSafety = safetyGeneration.value
     confirmState.value = {
       title: opts.title,
       lines: opts.lines,
@@ -822,8 +909,13 @@ export const useDevice = defineStore('device', () => {
 
   function resolveConfirm(ok: boolean) {
     confirmState.value = null
-    confirmResolve?.(ok)
+    confirmResolve?.(ok && confirmSafety === safetyGeneration.value)
     confirmResolve = null
+  }
+
+  function cancelConfirmFor(titlePrefixes: string[]) {
+    const title = confirmState.value?.title
+    if (title && titlePrefixes.some((prefix) => title.startsWith(prefix))) resolveConfirm(false)
   }
 
   /* ── v1.3 action layer ─────────────────────────────────────────────────────────────── */
@@ -864,18 +956,25 @@ export const useDevice = defineStore('device', () => {
     }
     const r = await request<ActionView>(name, payload, timeoutMs)
     if (!r.ok) {
-      toast('err', `${name} 下发失败`, errText(r.error))
+      toast('err', `${name} 未确认`, `${errText(r.error)}；如果设备已接收，动作可能已执行。不会自动重发，请人工确认现场。`)
       return null
     }
     lastAction.value = r.data
+    if (!r.data.ok && !r.data.unconfirmed) {
+      const hint = r.data.result === 4 ? '状态未就绪或故障锁存；检查设备后人工重新发起。'
+        : r.data.result === 9 ? '设备忙或参数尚在提交 / 恢复；等待就绪后人工重新发起。'
+        : r.data.message ?? '检查设备状态后人工确认。'
+      toast('err', `${name} 被设备拒绝（${r.data.result}）`, `${hint} 不会自动重发运动。`)
+    }
     return r.data
   }
 
   /** Idempotent emergency stop (`0x31`): highest priority, up to 5 resends; never "fails". */
   async function estopSend(): Promise<ActionView | null> {
+    safetyGeneration.value++
     const a = await sendAction('estop', CMD_ESTOP, {}, 3000)
     if (a?.unconfirmed) toast('err', '急停未确认，可能已执行', '设备无应答，请人工确认现场')
-    else if (a) toast('ok', '急停已下发')
+    else if (a?.ok) toast('ok', '急停已下发')
     return a
   }
 
@@ -998,8 +1097,12 @@ export const useDevice = defineStore('device', () => {
     estop.value = null
   }
 
+  let unsubscribeEvents: (() => void) | null = null
+  let started = false
   function start() {
-    onEvent(handleEvent)
+    if (started) return
+    started = true
+    unsubscribeEvents = onEvent(handleEvent)
     const token = new URLSearchParams(location.search).get('token')
     connect()
     // The cookie is set by the page response; keep the one-time token out of history/address bar.
@@ -1007,7 +1110,13 @@ export const useDevice = defineStore('device', () => {
   }
 
   function stop() {
+    started = false
+    unsubscribeEvents?.()
+    unsubscribeEvents = null
     close()
+    stopAutotunePolling()
+    clearToastTimers()
+    toasts.value = []
   }
 
   return {
@@ -1049,6 +1158,8 @@ export const useDevice = defineStore('device', () => {
     linkName,
     telemetryMetaV13,
     lastAction,
+    motionReports,
+    safetyGeneration,
     latency,
     estop,
     autotune,
@@ -1108,6 +1219,7 @@ export const useDevice = defineStore('device', () => {
     setAccent,
     askConfirm,
     resolveConfirm,
+    cancelConfirmFor,
     toast,
     param,
   }

@@ -344,7 +344,7 @@ const writeOk = computed(() => !!dev.lastWrite && dev.lastWrite.ms <= writeBudge
             />
             曲线抽稀（LTTB，最多 1200 点）
           </label>
-          <span class="hint">R24：默认不抽稀；开启后仅影响绘图，不改变数据与非法点标记。</span>
+          <span class="hint">R24：默认启用；关闭后最多绘制最近 3000 点。</span>
         </div>
         <footer class="ffoot">
           <button class="btn primary" @click="dev.savePerf({ ...perf })">保存性能设置</button>

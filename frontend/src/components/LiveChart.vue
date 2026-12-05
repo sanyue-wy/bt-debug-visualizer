@@ -68,26 +68,28 @@ const chartSeries = computed<ChartSeries[]>(() =>
   }),
 )
 
-/**
- * Telemetry arrives at up to 100 frames/s (50 Hz × 2 channels). Rebuilding every chart series
- * on each frame copies the whole ring and redraws uPlot, which saturates a CPU core on real
- * hardware. Paint at ~12 Hz instead; samples are still appended at full rate, so nothing is lost.
- */
+/** Telemetry can arrive faster than useful redraws, so cap chart updates at about 12.5 Hz. */
 const paintTimes = shallowRef<number[]>([])
 const paintSeries = shallowRef<ChartSeries[]>([])
+const PAINT_INTERVAL_MS = 80
 let paintTimer: number | null = null
+let paintFrame: number | null = null
 function schedulePaint() {
   if (paintTimer !== null) return
   paintTimer = window.setTimeout(() => {
     paintTimer = null
-    paintTimes.value = times.value
-    paintSeries.value = chartSeries.value
-  }, 80)
+    paintFrame = window.requestAnimationFrame(() => {
+      paintFrame = null
+      paintTimes.value = times.value
+      paintSeries.value = chartSeries.value
+    })
+  }, PAINT_INTERVAL_MS)
 }
 watch(() => times.value.length, schedulePaint)
 watch(active, schedulePaint, { deep: true })
 onBeforeUnmount(() => {
   if (paintTimer !== null) window.clearTimeout(paintTimer)
+  if (paintFrame !== null) window.cancelAnimationFrame(paintFrame)
 })
 
 function lastValue(id: string): string {

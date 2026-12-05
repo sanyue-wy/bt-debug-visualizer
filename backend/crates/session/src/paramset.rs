@@ -13,8 +13,12 @@
 
 use pdef::{DType, ModelTable, ParamMeta, Persistence};
 use protocol::ValueType;
+use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+
+/// Bound the recent change history copied into each parameter-set snapshot.
+pub const CHANGE_LOG_CAP: usize = 2_000;
 
 /// One stored parameter value. The wire type is kept next to the number so a value can be
 /// re-encoded exactly as the table declares (`Value::from_f64_for_type`).
@@ -30,13 +34,13 @@ pub struct StoredValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeResult {
-    /// Device accepted, readback matched.
+    /// Device accepted and readback matched, or a pulse was acknowledged (not completed).
     Applied,
     /// Device accepted but readback differed (kept device value, flagged).
     ReadbackMismatch,
     /// Device rejected with a result code.
     Rejected,
-    /// No response within the retry budget; marked "未生效".
+    /// No response within the retry budget. A pulse may have executed; never replay it.
     Timeout,
     /// Not sent: validation refused it (2xxx).
     Blocked,
@@ -67,9 +71,66 @@ pub struct ParamSet {
     pub pset_version: u32,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    // Old archives/tables described pulses as ordinary rw RAM values. Filter at both
+    // boundaries, even if callers populated this public map directly or the table changed.
+    #[serde(serialize_with = "serialize_values", deserialize_with = "deserialize_values")]
     pub values: BTreeMap<String, StoredValue>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_change_log")]
     pub change_log: Vec<ChangeEntry>,
+}
+
+/// Known SET pulses, not reusable parameter values. Keep old user tables compatible without
+/// action metadata; only these confirmed protocol IDs are special, regardless of persistence.
+pub fn is_trigger_param(id: &str) -> bool {
+    matches!(id, validate::ESTOP_RESET_PARAM | "LIFT_ZERO")
+}
+
+fn serialize_values<S>(values: &BTreeMap<String, StoredValue>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    values.iter().filter(|(id, _)| !is_trigger_param(id)).collect::<BTreeMap<_, _>>().serialize(serializer)
+}
+
+fn deserialize_values<'de, D>(deserializer: D) -> Result<BTreeMap<String, StoredValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut values = BTreeMap::<String, StoredValue>::deserialize(deserializer)?;
+    values.retain(|id, _| !is_trigger_param(id));
+    Ok(values)
+}
+
+fn deserialize_change_log<'de, D>(deserializer: D) -> Result<Vec<ChangeEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ChangeLogVisitor;
+
+    impl<'de> Visitor<'de> for ChangeLogVisitor {
+        type Value = Vec<ChangeEntry>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array of parameter changes")
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let capacity = sequence.size_hint().unwrap_or(0).min(CHANGE_LOG_CAP);
+            let mut recent = VecDeque::with_capacity(capacity);
+            while let Some(entry) = sequence.next_element::<ChangeEntry>()? {
+                if recent.len() == CHANGE_LOG_CAP {
+                    recent.pop_front();
+                }
+                recent.push_back(entry);
+            }
+            Ok(recent.into_iter().collect())
+        }
+    }
+
+    deserializer.deserialize_seq(ChangeLogVisitor)
 }
 
 /// Wire type for a table dtype. `float64`, `string` and `bool` have no dedicated L2 type;
@@ -94,6 +155,9 @@ impl ParamSet {
     ) -> Self {
         let mut values = BTreeMap::new();
         for p in &table.params {
+            if is_trigger_param(&p.id) {
+                continue;
+            }
             let Some(wire) = wire_type_for(p.dtype) else { continue };
             values.insert(
                 p.id.clone(),
@@ -114,11 +178,17 @@ impl ParamSet {
     }
 
     pub fn value(&self, id: &str) -> Option<f64> {
+        if is_trigger_param(id) {
+            return None;
+        }
         self.values.get(id).map(|v| v.value)
     }
 
-    /// Store a value; returns the previous one. Callers validate first.
+    /// Store a reusable value; triggers only remove stale retained values. Returns the old one.
     pub fn set_value(&mut self, meta: &ParamMeta, value: f64, now_ms: u64) -> Option<f64> {
+        if is_trigger_param(&meta.id) {
+            return self.values.remove(&meta.id).map(|v| v.value);
+        }
         let wire = wire_type_for(meta.dtype).map(|w| w.byte()).unwrap_or(0);
         let old = self.values.get(&meta.id).map(|v| v.value);
         self.values
@@ -130,6 +200,18 @@ impl ParamSet {
     pub fn record(&mut self, entry: ChangeEntry) {
         self.updated_at_ms = self.updated_at_ms.max(entry.at_ms);
         self.change_log.push(entry);
+        if self.change_log.len() > CHANGE_LOG_CAP {
+            let excess = self.change_log.len() - CHANGE_LOG_CAP;
+            self.change_log.drain(..excess);
+        }
+    }
+
+    /// Trim older snapshots loaded from disk or imported from a legacy archive.
+    pub fn trim_change_log(&mut self) {
+        if self.change_log.len() > CHANGE_LOG_CAP {
+            let excess = self.change_log.len() - CHANGE_LOG_CAP;
+            self.change_log = self.change_log.split_off(excess);
+        }
     }
 
     /// Rule 2/3: bump only when the whole group succeeded and readback matched.
@@ -178,6 +260,9 @@ pub fn diff(
 ) -> Vec<DiffEntry> {
     let mut out = Vec::new();
     for p in &table.params {
+        if is_trigger_param(&p.id) {
+            continue;
+        }
         match (local.get(&p.id).map(|v| v.value), device.get(&p.id).copied()) {
             (Some(l), Some(d)) => {
                 // Compare at the wire resolution so float32 rounding does not look like a diff.
@@ -210,7 +295,7 @@ pub fn diff(
     // Parameters the device reports but the table does not know (newer firmware).
     let known: std::collections::HashSet<&str> = table.params.iter().map(|p| p.id.as_str()).collect();
     for (id, value) in device {
-        if !known.contains(id.as_str()) && !local.contains_key(id) {
+        if !is_trigger_param(id) && !known.contains(id.as_str()) && !local.contains_key(id) {
             out.push(DiffEntry {
                 param_id: id.clone(),
                 kind: DiffKind::OnlyDevice,
@@ -244,6 +329,68 @@ mod tests {
         serde_json::from_value(v["payload"].clone()).expect("payload")
     }
 
+    fn change(at_ms: u64) -> ChangeEntry {
+        ChangeEntry {
+            at_ms,
+            param_id: "POS_KP".into(),
+            old_value: None,
+            new_value: at_ms as f64,
+            result: ChangeResult::Applied,
+            code: None,
+            batch: None,
+        }
+    }
+
+    #[test]
+    fn recording_keeps_the_latest_changes_in_order() {
+        let mut set = ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0);
+        for at_ms in 0..(CHANGE_LOG_CAP + 7) as u64 {
+            set.record(change(at_ms));
+        }
+        assert_eq!(set.change_log.len(), CHANGE_LOG_CAP);
+        assert_eq!(set.change_log.first().unwrap().at_ms, 7);
+        assert_eq!(set.change_log.last().unwrap().at_ms, (CHANGE_LOG_CAP + 6) as u64);
+        assert_eq!(set.updated_at_ms, (CHANGE_LOG_CAP + 6) as u64);
+    }
+
+    #[test]
+    fn trimming_legacy_history_releases_its_large_allocation() {
+        let mut set = ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0);
+        set.change_log = (0..(CHANGE_LOG_CAP * 4) as u64).map(change).collect();
+        let old_capacity = set.change_log.capacity();
+        set.trim_change_log();
+        assert_eq!(set.change_log.len(), CHANGE_LOG_CAP);
+        assert_eq!(set.change_log.first().unwrap().at_ms, (CHANGE_LOG_CAP * 3) as u64);
+        assert_eq!(set.change_log.last().unwrap().at_ms, (CHANGE_LOG_CAP * 4 - 1) as u64);
+        assert!(set.change_log.capacity() < old_capacity);
+        assert!(set.change_log.capacity() <= CHANGE_LOG_CAP * 2);
+    }
+
+    #[test]
+    fn loading_legacy_history_keeps_a_bounded_recent_array() {
+        let mut set = ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0);
+        set.change_log = (0..(CHANGE_LOG_CAP * 4) as u64).map(change).collect();
+        let legacy_json = serde_json::to_string(&set).unwrap();
+        let loaded: ParamSet = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(loaded.change_log.len(), CHANGE_LOG_CAP);
+        assert_eq!(loaded.change_log.first().unwrap().at_ms, (CHANGE_LOG_CAP * 3) as u64);
+        assert_eq!(loaded.change_log.last().unwrap().at_ms, (CHANGE_LOG_CAP * 4 - 1) as u64);
+        assert!(loaded.change_log.capacity() <= CHANGE_LOG_CAP * 2);
+
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(saved["changeLog"].as_array().unwrap().len(), CHANGE_LOG_CAP);
+        assert!(saved.get("change_log").is_none());
+    }
+
+    #[test]
+    fn loading_a_set_without_history_defaults_to_an_empty_log() {
+        let set = ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0);
+        let mut json = serde_json::to_value(set).unwrap();
+        json.as_object_mut().unwrap().remove("changeLog");
+        let loaded: ParamSet = serde_json::from_value(json).unwrap();
+        assert!(loaded.change_log.is_empty());
+    }
+
     #[test]
     fn defaults_follow_the_sample_table() {
         let set = ParamSet::from_defaults(&table(), "小车1", "1A2B3C4D5E6F708192A3B4C5", vec!["car".into()], 0);
@@ -252,6 +399,89 @@ mod tests {
         assert_eq!(set.value("POS_KP"), Some(2.4));
         assert_eq!(set.values["GYRO_FILT"].wire_type, ValueType::Uint8.byte());
         assert_eq!(set.values["ENC_CPR"].wire_type, ValueType::Uint16.byte());
+    }
+
+    #[test]
+    fn trigger_defaults_and_readbacks_are_never_reusable_values() {
+        let mut t = table();
+        for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+            let mut p = t.params[0].clone();
+            p.id = id.into();
+            p.default = 1.0; // An old user table may even have an activated default.
+            p.dtype = DType::Uint8;
+            p.persistence = Persistence::Ram;
+            t.params.push(p);
+        }
+        let mut set = ParamSet::from_defaults(&t, "x", "uid", vec!["car".into()], 0);
+        for p in &t.params[t.params.len() - 2..] {
+            assert!(!set.values.contains_key(&p.id));
+            // Old in-memory state must also be cleaned by an update.
+            set.values.insert(p.id.clone(), StoredValue {
+                value: 1.0, wire_type: ValueType::Uint8.byte(), updated_at_ms: 0,
+            });
+            set.set_value(p, 1.0, 1);
+            assert!(!set.values.contains_key(&p.id));
+            set.set_value(p, 0.0, 2);
+            assert!(!set.values.contains_key(&p.id));
+        }
+    }
+
+    #[test]
+    fn legacy_trigger_values_are_filtered_on_import_and_export_but_audit_survives() {
+        let mut set = ParamSet::from_defaults(&table(), "x", "uid", vec!["car".into()], 0);
+        for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+            set.values.insert(id.into(), StoredValue {
+                value: 1.0, wire_type: ValueType::Uint8.byte(), updated_at_ms: 0,
+            });
+            set.record(ChangeEntry {
+                at_ms: 1, param_id: id.into(), old_value: None, new_value: 1.0,
+                result: ChangeResult::Applied, code: None, batch: None,
+            });
+        }
+        let mut json = serde_json::to_value(&set).unwrap();
+        for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+            assert!(json["values"].get(id).is_none(), "activated commands must never be exported");
+            // Re-create an archive written by an older host, including a removed-table ID.
+            json["values"][id] = serde_json::to_value(StoredValue {
+                value: 1.0, wire_type: ValueType::Uint8.byte(), updated_at_ms: 0,
+            }).unwrap();
+        }
+        let imported: ParamSet = serde_json::from_value(json).unwrap();
+        for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+            assert!(!imported.values.contains_key(id), "old archives must be sanitized");
+        }
+        assert_eq!(imported.values["POS_KP"], set.values["POS_KP"]);
+        assert_eq!(imported.change_log, set.change_log, "audit records are not reusable commands");
+    }
+
+    #[test]
+    fn diff_ignores_legacy_triggers_even_when_the_table_no_longer_contains_them() {
+        let mut t = table();
+        let mut local = BTreeMap::new();
+        let mut device = BTreeMap::new();
+        for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+            local.insert(id.into(), StoredValue {
+                value: 1.0, wire_type: ValueType::Uint8.byte(), updated_at_ms: 0,
+            });
+            device.insert(id.into(), 0.0);
+        }
+        assert!(diff(&t, &local, &device).is_empty(), "removed triggers must not block reconcile");
+        // Exercise the newer-firmware unknown-device branch, without a matching local value.
+        assert!(diff(&t, &BTreeMap::new(), &device).is_empty());
+        for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+            let mut p = t.params[0].clone();
+            p.id = id.into();
+            p.persistence = Persistence::Ram;
+            t.params.push(p);
+        }
+        assert!(diff(&t, &local, &device).is_empty(), "known triggers must not become changes");
+        local.insert("POS_KP".into(), StoredValue {
+            value: 3.0, wire_type: ValueType::Float32.byte(), updated_at_ms: 0,
+        });
+        device.insert("POS_KP".into(), 2.0);
+        let d = diff(&t, &local, &device);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].param_id, "POS_KP");
     }
 
     #[test]

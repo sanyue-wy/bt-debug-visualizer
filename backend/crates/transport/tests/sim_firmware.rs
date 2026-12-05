@@ -23,6 +23,7 @@ impl Sim {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         transport.on_data(Box::new(move |chunk| {
             let _ = tx.send(chunk.to_vec());
+            Ok(())
         }));
         transport.connect().unwrap();
         Self {

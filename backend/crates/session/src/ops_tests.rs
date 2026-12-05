@@ -17,6 +17,25 @@ fn table() -> ModelTable {
     serde_json::from_value(v["payload"].clone()).expect("payload")
 }
 
+/// Legacy tables describe these pulses as ordinary rw RAM parameters, with no action metadata.
+fn trigger_table() -> ModelTable {
+    let mut t = table();
+    for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+        let mut p = t.params[0].clone();
+        p.id = id.into();
+        p.group = "触发命令".into();
+        p.dtype = DType::Uint8;
+        p.min = 0.0;
+        p.max = 1.0;
+        p.step = 1.0;
+        p.default = 0.0;
+        p.access = Access::Rw;
+        p.persistence = pdef::Persistence::Ram;
+        t.params.push(p);
+    }
+    t
+}
+
 fn decode(wire: &[u8]) -> Frame {
     let mut d = framing::Deframer::new();
     let payload = d.push(wire).into_iter().next().unwrap().unwrap();
@@ -243,6 +262,279 @@ async fn single_write_updates_local_value_from_readback() {
     assert!((h.session.values["POS_KP"] - 3.5).abs() < 1e-6);
     assert!((h.session.pset.as_ref().unwrap().value("POS_KP").unwrap() - 3.5).abs() < 1e-6);
     assert_eq!(store.lock().unwrap()["POS_KP"], 3.5);
+}
+
+#[tokio::test]
+async fn trigger_ack_succeeds_without_readback_or_reusable_value() {
+    for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+        let t = trigger_table();
+        let mut h = Harness::with_table(
+            t.clone(),
+            |req| match req.cmd {
+                CMD_SET => {
+                    let (_, value) = protocol::parse_set(&req.payload).unwrap();
+                    assert_eq!(value.as_f64(), 1.0);
+                    vec![Frame::response(CMD_SET, req.seq, ResultCode::Accepted, vec![]).unwrap()]
+                }
+                // Pulse latches self-clear, so GET cannot verify a requested 1.
+                CMD_GET => {
+                    let id = protocol::parse_get(&req.payload).unwrap();
+                    vec![Frame::response(CMD_GET, req.seq, ResultCode::Accepted,
+                        encode_get_response(&id, Value::Uint8(0))).unwrap()]
+                }
+                _ => vec![],
+            },
+            None,
+        );
+        if id == "ESTOP_RESET" {
+            h.session.state = DeviceState::Fault;
+        }
+        h.session.pset = Some(ParamSet::from_defaults(&t, "x", "uid", vec!["car".into()], 0));
+        let mut send = h.send();
+        let mut read = h.send();
+        let out = h.session.write_param(id, 1.0, &mut send, &mut read).await.unwrap();
+        assert!(out.ok(), "{id}: ACK must not fail because the pulse reads back 0");
+        assert!(out.readback_ok, "{id}: no retained value needs verification");
+        assert_eq!(out.readback, None, "ACK-only is not a measured result");
+        assert_eq!(out.device_value, None, "ACK must not invent a retained 1");
+        assert_eq!(out.result, ChangeResult::Applied);
+        assert!(out.message.contains("接收") && out.message.contains("不表示"));
+        assert_eq!(h.frames.load(Ordering::Relaxed), 1, "no immediate GET for a pulse");
+        assert!(!h.session.values.contains_key(id));
+        let pset = h.session.pset.as_ref().unwrap();
+        assert!(!pset.values.contains_key(id));
+        assert_eq!(pset.pset_version, 1);
+        let entry = pset.change_log.last().unwrap();
+        assert_eq!(entry.new_value, 1.0, "retain the explicit command in the audit only");
+        assert_eq!(entry.result, ChangeResult::Applied);
+    }
+}
+
+#[tokio::test]
+async fn explicit_trigger_writes_preserve_state_validation() {
+    for (id, state) in [
+        ("LIFT_ZERO", DeviceState::Fault),
+        ("ESTOP_RESET", DeviceState::Disconnected),
+        ("ESTOP_RESET", DeviceState::SelfTest),
+        ("ESTOP_RESET", DeviceState::Calibrating),
+    ] {
+        let mut h = Harness::with_table(trigger_table(), |_| vec![], None);
+        h.session.state = state;
+        let mut send = h.send();
+        let mut read = h.send();
+        let err = h.session.write_param(id, 1.0, &mut send, &mut read).await.unwrap_err();
+        assert_eq!(err.code, errors::STATE_NOT_ALLOWED);
+        assert_eq!(h.frames.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn trigger_readback_never_enters_reusable_values() {
+    let t = trigger_table();
+    let mut h = Harness::with_table(
+        t.clone(),
+        |req| {
+            let id = protocol::parse_get(&req.payload).unwrap();
+            vec![Frame::response(CMD_GET, req.seq, ResultCode::Accepted,
+                encode_get_response(&id, Value::Uint8(1))).unwrap()]
+        },
+        None,
+    );
+    h.session.pset = Some(ParamSet::from_defaults(&t, "x", "uid", vec!["car".into()], 0));
+    let mut send = h.send();
+    for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+        h.session.values.insert(id.into(), 1.0);
+        h.session.pset.as_mut().unwrap().values.insert(id.into(), crate::paramset::StoredValue {
+            value: 1.0, wire_type: ValueType::Uint8.byte(), updated_at_ms: 0,
+        });
+        assert_eq!(h.session.read_param(id, &mut send).await.unwrap(), 1.0);
+        assert!(!h.session.values.contains_key(id));
+        assert!(!h.session.pset.as_ref().unwrap().values.contains_key(id));
+    }
+}
+
+#[tokio::test]
+async fn trigger_lost_ack_is_never_retried_even_with_action_dedup() {
+    for dedup in [false, true] {
+        for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+            let t = trigger_table();
+            let mut h = Harness::with_table(t.clone(), |_| vec![], None);
+            h.session.client.set_action_dedup(dedup);
+            h.session.client.set_policy(RetryPolicy {
+                timeout: Duration::from_millis(20), max_attempts: 3,
+            });
+            h.session.pset = Some(ParamSet::from_defaults(&t, "x", "uid", vec!["car".into()], 0));
+            let mut send = h.send();
+            let mut read = h.send();
+            let out = h.session.write_param(id, 1.0, &mut send, &mut read).await.unwrap();
+            assert_eq!(h.frames.load(Ordering::Relaxed), 1, "{id}, dedup={dedup}");
+            assert!(!out.ok());
+            assert_eq!(out.result, ChangeResult::Timeout);
+            assert!(out.message.contains("未知"));
+            let pset = h.session.pset.as_ref().unwrap();
+            assert!(!pset.values.contains_key(id));
+            assert_eq!(pset.change_log.len(), 1);
+            assert_eq!(pset.change_log[0].result, ChangeResult::Timeout);
+        }
+    }
+}
+
+#[tokio::test]
+async fn trigger_rejection_preserves_the_device_code_and_audit_without_retry() {
+    for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+        for code in [ResultCode::StateNotAllowed, ResultCode::Busy] {
+            let t = trigger_table();
+            let mut h = Harness::with_table(
+                t.clone(),
+                move |req| {
+                    assert_eq!(req.cmd, CMD_SET);
+                    vec![Frame::response(CMD_SET, req.seq, code, vec![]).unwrap()]
+                },
+                None,
+            );
+            h.session.client.set_action_dedup(true);
+            h.session.pset = Some(ParamSet::from_defaults(&t, "x", "uid", vec!["car".into()], 0));
+            let mut send = h.send();
+            let mut read = h.send();
+            let out = h.session.write_param(id, 1.0, &mut send, &mut read).await.unwrap();
+            assert_eq!(out.result, ChangeResult::Rejected);
+            assert_eq!(out.code, code.error_code());
+            assert!(!out.ok());
+            assert_eq!(out.readback, None);
+            assert_eq!(h.frames.load(Ordering::Relaxed), 1);
+            let pset = h.session.pset.as_ref().unwrap();
+            assert!(!pset.values.contains_key(id));
+            assert_eq!(pset.change_log[0].code, code.error_code());
+        }
+    }
+}
+
+#[tokio::test]
+async fn group_download_excludes_legacy_triggers_and_trigger_only_is_a_noop() {
+    for group in ["diff", "触发命令"] {
+        let t = trigger_table();
+        let store = seeded();
+        let mut h = Harness::with_table(t.clone(), device_handler(store.clone(), None), None);
+        let mut pset = ParamSet::from_defaults(&t, "x", "uid", vec!["car".into()], 0);
+        // Simulate legacy/in-memory values, bypassing normal insertion and deserialization.
+        for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+            pset.values.insert(id.into(), crate::paramset::StoredValue {
+                value: 1.0, wire_type: ValueType::Uint8.byte(), updated_at_ms: 0,
+            });
+        }
+        h.session.pset = Some(pset);
+        let mut values = BTreeMap::from([
+            ("ESTOP_RESET".into(), 1.0), ("LIFT_ZERO".into(), 1.0),
+        ]);
+        if group == "diff" {
+            values.insert("POS_KP".into(), 3.5);
+        } else {
+            // Bulk writes must not inherit the single-write fault-reset exception.
+            h.session.state = DeviceState::Fault;
+            h.session.device_pset_ver = 7; // Excluded-only batches are no-ops, even with stale versions.
+        }
+        let mut send = h.send();
+        let mut read = h.send();
+        let out = h.session.write_group(group, &values, &mut send, &mut read).await.unwrap();
+        let expected = usize::from(group == "diff");
+        assert_eq!(out.applied, expected);
+        assert_eq!(out.failed, 0);
+        assert_eq!(out.items.len(), expected);
+        assert_eq!(out.version_bumped, expected > 0);
+        assert_eq!(h.frames.load(Ordering::Relaxed), expected * 3); // SET, GET, version
+        assert!(!store.lock().unwrap().contains_key("ESTOP_RESET"));
+        assert!(!store.lock().unwrap().contains_key("LIFT_ZERO"));
+    }
+}
+
+#[tokio::test]
+async fn group_download_excludes_triggers_missing_from_the_table() {
+    let mut h = Harness::new(|_| panic!("an unknown-table trigger must never be sent"));
+    let values = BTreeMap::from([("ESTOP_RESET".into(), 1.0), ("LIFT_ZERO".into(), 1.0)]);
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.write_group("legacy", &values, &mut send, &mut read).await.unwrap();
+    assert_eq!(out.applied, 0);
+    assert_eq!(out.failed, 0);
+    assert!(!out.version_bumped);
+    assert_eq!(h.frames.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn trigger_list_readback_does_not_become_a_reusable_target() {
+    let mut t = trigger_table();
+    t.params.retain(|p| p.id == "ESTOP_RESET" || p.id == "LIFT_ZERO");
+    let mut h = Harness::with_table(
+        t,
+        |req| {
+            assert_eq!(req.cmd, CMD_LIST);
+            let index = protocol::parse_list_request(&req.payload).unwrap();
+            let id = if index == 0 { "ESTOP_RESET" } else { "LIFT_ZERO" };
+            let item = ListItem {
+                total: 2, index, id: ParamId::new(id).unwrap(),
+                value: Value::Uint8(1),
+            };
+            vec![Frame::response(CMD_LIST, req.seq, ResultCode::Accepted,
+                encode_list_response(&item).unwrap()).unwrap()]
+        },
+        None,
+    );
+    let mut send = h.send();
+    let out = h.session.read_all(&mut send).await.unwrap();
+    assert_eq!(out.source, "list");
+    for id in ["ESTOP_RESET", "LIFT_ZERO"] {
+        assert!(!out.values.contains_key(id));
+        assert!(!h.session.values.contains_key(id));
+    }
+}
+
+#[tokio::test]
+async fn apply_diff_excludes_trigger_entries_even_when_supplied_directly() {
+    let t = trigger_table();
+    let store = seeded();
+    let mut h = Harness::with_table(t.clone(), device_handler(store.clone(), None), None);
+    h.session.pset = Some(ParamSet::from_defaults(&t, "x", "uid", vec!["car".into()], 0));
+    let entries = BTreeMap::from([
+        ("ESTOP_RESET".into(), 1.0), ("LIFT_ZERO".into(), 1.0), ("POS_KP".into(), 3.5),
+    ]);
+    let mut send = h.send();
+    let mut read = h.send();
+    let out = h.session.apply_diff(&entries, &mut send, &mut read).await.unwrap();
+    assert_eq!(out.applied, 1);
+    assert_eq!(out.items[0].param_id, "POS_KP");
+    assert_eq!(h.frames.load(Ordering::Relaxed), 3);
+    assert!(!store.lock().unwrap().contains_key("ESTOP_RESET"));
+    assert!(!store.lock().unwrap().contains_key("LIFT_ZERO"));
+}
+
+#[tokio::test]
+async fn motion_32_34_surface_state04_and_busy09_without_retry_or_status_change() {
+    for cmd in [CMD_MOTOR_CTRL, CMD_CHASSIS_MOVE] {
+        for code in [ResultCode::StateNotAllowed, ResultCode::Busy] {
+            let mut h = Harness::new(move |req| {
+                if req.cmd == CMD_HELLO {
+                    return hello_frame_v13(req, CAP_MOTOR_CTRL | CAP_CHASSIS_DIFF, "Example_Car");
+                }
+                assert_eq!(req.cmd, cmd);
+                vec![Frame::response(req.cmd, req.seq, code, vec![]).unwrap()]
+            });
+            let mut send = h.send();
+            h.session.hello(&mut send).await.unwrap();
+            let out = if cmd == CMD_MOTOR_CTRL {
+                h.session.motor_ctrl(0, 1, 4.0, 100, &mut send).await.unwrap()
+            } else {
+                h.session.chassis_move(1, 100.0, 10.0, 100, &mut send).await.unwrap()
+            };
+            assert!(!out.ok);
+            assert!(!out.unconfirmed, "a rejection is known, not an unknown timeout");
+            assert_eq!(out.result, code.byte());
+            assert_eq!(out.attempts, 1);
+            assert!(out.message.is_some());
+            assert_eq!(h.frames.load(Ordering::Relaxed), 2, "HELLO + one action, no retry");
+            assert_eq!(h.session.state, DeviceState::Idle);
+            assert_eq!(h.session.keepalive.interval_ms(), PING_INTERVAL_IDLE_MS);
+        }
+    }
 }
 
 #[tokio::test]
@@ -734,8 +1026,8 @@ async fn servo_batch_rejects_bad_index_and_range_before_sending() {
 fn entering_motion_rearms_the_keepalive() {
     let mut k = Keepalive::new();
     let t0 = Instant::now();
-    k.schedule_after(t0); // idle: next PING due 2000 ms later
-    assert!(!k.is_due(t0 + Duration::from_millis(900)));
+    k.schedule_after(t0); // idle: next PING due 700 ms later
+    assert!(!k.is_due(t0 + Duration::from_millis(600)));
     k.set_motion_at(true, t0 + Duration::from_millis(500));
     assert!(
         k.is_due(t0 + Duration::from_millis(1000)),

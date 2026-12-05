@@ -1,14 +1,15 @@
 <script setup lang="ts">
 /** A parameter group with per-item download and whole-group download (R25, AC-13/AC-14).
  *
- *  Group download sends every writable member in table order, stops at the first failure and
- *  never resends a succeeded item; only a fully applied + readback-matching group bumps the
- *  parameter-set version (the backend owns those rules).
+ *  Group download sends reusable writable members in table order, excluding pulse commands.
+ *  It stops at the first failure and never resends a succeeded item; only a fully accepted +
+ *  readback-matching group bumps the version. Readback is not proof of board application.
  */
 import { computed, reactive, watch } from 'vue'
 import { useDevice } from '../stores/device'
 import type { ParamMeta } from '../types/protocol'
 import { fmtValue } from '../utils/params'
+import { isTriggerParam } from '../utils/command-safety'
 import ParamRow from './ParamRow.vue'
 
 const props = defineProps<{
@@ -61,7 +62,8 @@ function isDirty(p: ParamMeta): boolean {
   return Math.abs(d - v) > Math.max(1e-9, p.step / 1000)
 }
 
-const writable = computed(() => props.items.filter((p) => p.access === 'rw'))
+// Pulse commands must remain explicit single writes, never members of a download.
+const writable = computed(() => props.items.filter((p) => p.access === 'rw' && !isTriggerParam(p.id)))
 const dirtyIds = computed(() => writable.value.filter((p) => isDirty(p)).map((p) => p.id))
 const busyGroup = computed(() => dev.busy === `group:${props.group}`)
 const mismatch = computed(() => dev.status?.versionMismatch ?? false)
@@ -136,7 +138,7 @@ const lastResult = computed(() => {
 
     <div v-if="lastResult" class="batch" :class="lastResult.partial ? 'part' : 'ok'">
       <span>
-        {{ lastResult.partial ? '部分生效' : '整组成功' }}：{{ lastResult.applied }} 成功 / {{ lastResult.failed }} 失败
+        {{ lastResult.partial ? '部分写入' : '整组回读一致' }}：{{ lastResult.applied }} 成功 / {{ lastResult.failed }} 失败
         <template v-if="lastResult.partial && lastResult.stoppedAt">，停在 <code>{{ lastResult.stoppedAt }}</code>，成功项未重发</template>
         <template v-if="lastResult.versionBumped">，版本 → {{ lastResult.psetVersion }}</template>
         <template v-else>，版本号不变（仅整组全成功才 +1）</template>
@@ -152,7 +154,7 @@ const lastResult = computed(() => {
         :param="p"
         :device-value="deviceOf(p.id)"
         :illegal="dev.illegal.has(p.id)"
-        :busy="dev.busy === `write:${p.id}`"
+        :busy="!!dev.busy"
         @update:model-value="onEdit(p.id, $event)"
         @send="sendOne(p)"
       />

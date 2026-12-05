@@ -11,19 +11,30 @@
 //! btleplug is async while [`BluetoothTransport`] is not, so this transport owns one OS thread
 //! with a current-thread runtime, like `SppTransport` does for the serial port.
 
-use crate::{BluetoothTransport, DataCb, StateCb, TransportError, TransportEvent};
+use crate::{
+    BluetoothTransport, DataCb, StateCb, TransportError, TransportEvent,
+    ESTOP_QUEUE_CAPACITY, WRITE_QUEUE_CAPACITY, try_queue_write, validate_write_size,
+};
 use btleplug::api::{
     Central, CharPropFlags, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
 use btleplug::platform::{Manager, Peripheral};
 use futures_util::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
+
+fn try_queue_estop_write(tx: &tokio_mpsc::Sender<Vec<u8>>, bytes: &[u8]) -> Result<(), TransportError> {
+    validate_write_size(bytes)?;
+    tx.try_send(bytes.to_vec()).map_err(|error| match error {
+        tokio_mpsc::error::TrySendError::Full(_) => TransportError::WriteFailed("BLE estop queue is full".into()),
+        tokio_mpsc::error::TrySendError::Closed(_) => TransportError::PortLost("BLE writer stopped".into()),
+    })
+}
 
 /// Well-known 16-bit UUIDs are advertised as `0000xxxx-0000-1000-8000-00805f9b34fb`.
 pub const fn sig_uuid(short: u16) -> Uuid {
@@ -175,9 +186,9 @@ pub struct BleTransport {
     config: BleConfig,
     connected: bool,
     stop: Arc<AtomicBool>,
-    write_tx: Option<Sender<Vec<u8>>>,
+    write_tx: Option<SyncSender<Vec<u8>>>,
     /// Highest-priority channel for the `0x31` estop, consumed ahead of `write_tx`.
-    estop_tx: Option<tokio_mpsc::UnboundedSender<Vec<u8>>>,
+    estop_tx: Option<tokio_mpsc::Sender<Vec<u8>>>,
     join: Option<JoinHandle<()>>,
     on_data: Option<DataCb>,
     on_state: Option<StateCb>,
@@ -225,8 +236,8 @@ impl BluetoothTransport for BleTransport {
             .ok_or_else(|| TransportError::Config("state callback not set".into()))?;
         let stop = self.stop.clone();
         stop.store(false, Ordering::SeqCst);
-        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
-        let (estop_tx, estop_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
+        let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
+        let (estop_tx, estop_rx) = tokio_mpsc::channel::<Vec<u8>>(ESTOP_QUEUE_CAPACITY);
         let (open_tx, open_rx) = mpsc::channel::<Result<(), TransportError>>();
         self.write_tx = Some(write_tx);
         self.estop_tx = Some(estop_tx);
@@ -285,29 +296,23 @@ impl BluetoothTransport for BleTransport {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected && !self.stop.load(Ordering::SeqCst)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        if !self.connected {
+        if !self.is_connected() {
             return Err(TransportError::NotConnected);
         }
-        self.write_tx
-            .as_ref()
-            .ok_or(TransportError::NotConnected)?
-            .send(bytes.to_vec())
-            .map_err(|_| TransportError::PortLost("BLE I/O thread stopped".into()))
+        let tx = self.write_tx.as_ref().ok_or(TransportError::NotConnected)?;
+        try_queue_write(tx, bytes)
     }
 
     fn send_estop(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        if !self.connected {
+        if !self.is_connected() {
             return Err(TransportError::NotConnected);
         }
-        self.estop_tx
-            .as_ref()
-            .ok_or(TransportError::NotConnected)?
-            .send(bytes.to_vec())
-            .map_err(|_| TransportError::PortLost("BLE I/O thread stopped".into()))
+        let tx = self.estop_tx.as_ref().ok_or(TransportError::NotConnected)?;
+        try_queue_estop_write(tx, bytes)
     }
 
     fn on_data(&mut self, cb: DataCb) {
@@ -333,7 +338,7 @@ async fn run(
     cfg: BleConfig,
     stop: Arc<AtomicBool>,
     write_rx: mpsc::Receiver<Vec<u8>>,
-    mut estop_rx: tokio_mpsc::UnboundedReceiver<Vec<u8>>,
+    mut estop_rx: tokio_mpsc::Receiver<Vec<u8>>,
     open_tx: mpsc::Sender<Result<(), TransportError>>,
     on_data: &mut DataCb,
     on_state: &mut StateCb,
@@ -341,6 +346,7 @@ async fn run(
     macro_rules! fail {
         ($err:expr) => {{
             let err: TransportError = $err;
+            stop.store(true, Ordering::SeqCst);
             let _ = open_tx.send(Err(err.clone()));
             on_state(TransportEvent::Error(err));
             return;
@@ -474,6 +480,7 @@ async fn run(
         ($frame:expr) => {{
             for part in $frame.chunks(chunk) {
                 if let Err(e) = peripheral.write(&write_char, part, write_type).await {
+                    stop.store(true, Ordering::SeqCst);
                     on_state(TransportEvent::Error(TransportError::WriteFailed(e.to_string())));
                     let _ = peripheral.disconnect().await;
                     on_state(TransportEvent::Disconnected);
@@ -497,8 +504,9 @@ async fn run(
             write_frame!(frame);
             continue;
         }
-        while let Ok(frame) = write_rx.try_recv() {
+        if let Ok(frame) = write_rx.try_recv() {
             write_frame!(frame);
+            continue;
         }
         tokio::select! {
             // `biased;` polls top-to-bottom, so an estop always wins over a notification or
@@ -512,7 +520,13 @@ async fn run(
             }
             maybe = notifications.next() => {
                 if let Some(n) = maybe {
-                    on_data(&n.value);
+                    if let Err(e) = on_data(&n.value) {
+                        stop.store(true, Ordering::SeqCst);
+                        on_state(TransportEvent::Error(e));
+                        let _ = peripheral.disconnect().await;
+                        on_state(TransportEvent::Disconnected);
+                        return;
+                    }
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -520,6 +534,7 @@ async fn run(
         if last_poll.elapsed() >= Duration::from_secs(1) {
             last_poll = tokio::time::Instant::now();
             if !peripheral.is_connected().await.unwrap_or(false) {
+                stop.store(true, Ordering::SeqCst);
                 on_state(TransportEvent::Disconnected);
                 return;
             }
@@ -533,6 +548,25 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estop_queue_is_bounded_and_reports_full_closed_and_oversized_writes() {
+        assert_eq!(ESTOP_QUEUE_CAPACITY, 8);
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        try_queue_estop_write(&tx, b"estop 1").unwrap();
+        let error = try_queue_estop_write(&tx, b"estop 2").unwrap_err();
+        assert!(matches!(error, TransportError::WriteFailed(message) if message.contains("full")));
+        assert_eq!(rx.try_recv().unwrap(), b"estop 1");
+
+        let (closed_tx, closed_rx) = tokio_mpsc::channel(1);
+        drop(closed_rx);
+        assert!(matches!(try_queue_estop_write(&closed_tx, b"closed"), Err(TransportError::PortLost(_))));
+
+        let (sized_tx, mut sized_rx) = tokio_mpsc::channel(1);
+        let too_large = vec![0; crate::MAX_WRITE_SIZE + 1];
+        assert!(matches!(try_queue_estop_write(&sized_tx, &too_large), Err(TransportError::WriteFailed(_))));
+        assert!(matches!(sized_rx.try_recv(), Err(tokio_mpsc::error::TryRecvError::Empty)));
+    }
 
     #[test]
     fn sig_uuid_matches_the_16_bit_expansion() {
@@ -591,7 +625,7 @@ mod tests {
     #[test]
     fn connect_requires_a_target() {
         let mut t = BleTransport::new(BleConfig::default());
-        t.on_data(Box::new(|_| {}));
+        t.on_data(Box::new(|_| Ok(())));
         t.on_state(Box::new(|_| {}));
         assert!(matches!(t.connect(), Err(TransportError::Config(_))));
     }

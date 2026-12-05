@@ -22,10 +22,11 @@ use errors::{
     ErrorDef, CONNECT_TIMEOUT, NOT_CONNECTED, PORT_LOST, PORT_OPEN_FAILED, PORT_WRITE_FAILED,
     lookup,
 };
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -152,10 +153,39 @@ pub trait BluetoothTransport: Send {
     fn name(&self) -> &str;
 }
 
-/// Raw inbound byte chunks (may split frames) handed to the pipeline.
-pub type DataCb = Box<dyn FnMut(&[u8]) + Send>;
+/// Raw inbound byte chunks (may split frames) handed to the pipeline. Returning an error stops
+/// the link so the stream framer cannot continue after a dropped chunk.
+pub type DataCb = Box<dyn FnMut(&[u8]) -> Result<(), TransportError> + Send>;
 /// Connection/lifecycle events handed to the pipeline.
 pub type StateCb = Box<dyn FnMut(TransportEvent) + Send>;
+
+const WRITE_QUEUE_CAPACITY: usize = 32;
+const ESTOP_QUEUE_CAPACITY: usize = 8;
+const MAX_WRITE_SIZE: usize = 64 * 1024;
+
+fn validate_write_size(bytes: &[u8]) -> Result<(), TransportError> {
+    if bytes.len() > MAX_WRITE_SIZE {
+        return Err(TransportError::WriteFailed("one transport write may contain at most 64 KiB".into()));
+    }
+    Ok(())
+}
+
+fn try_queue_write(tx: &SyncSender<Vec<u8>>, bytes: &[u8]) -> Result<(), TransportError> {
+    validate_write_size(bytes)?;
+    tx.try_send(bytes.to_vec()).map_err(|error| match error {
+        mpsc::TrySendError::Full(_) => TransportError::WriteFailed("transport write queue is full".into()),
+        mpsc::TrySendError::Disconnected(_) => TransportError::PortLost("transport writer stopped".into()),
+    })
+}
+
+fn take_spp_estop_and_clear_pending(
+    estop_rx: &mpsc::Receiver<Vec<u8>>,
+    write_rx: &mpsc::Receiver<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let frame = estop_rx.try_recv().ok()?;
+    while write_rx.try_recv().is_ok() {}
+    Some(frame)
+}
 
 // ---------------------------------------------------------------------------
 // SPP
@@ -170,9 +200,9 @@ pub struct SppTransport {
     params: SerialParams,
     connected: bool,
     stop: Arc<AtomicBool>,
-    write_tx: Option<Sender<Vec<u8>>>,
+    write_tx: Option<SyncSender<Vec<u8>>>,
     /// Highest-priority channel drained ahead of `write_tx` by the writer thread.
-    estop_tx: Option<Sender<Vec<u8>>>,
+    estop_tx: Option<SyncSender<Vec<u8>>>,
     join: Option<JoinHandle<()>>,
     on_data: Option<DataCb>,
     on_state: Option<StateCb>,
@@ -204,8 +234,8 @@ impl BluetoothTransport for SppTransport {
         let on_state = self.on_state.take().ok_or_else(|| TransportError::Config("state callback not set".into()))?;
         let stop = self.stop.clone();
         stop.store(false, Ordering::SeqCst);
-        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
-        let (estop_tx, estop_rx) = mpsc::channel::<Vec<u8>>();
+        let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
+        let (estop_tx, estop_rx) = mpsc::sync_channel::<Vec<u8>>(ESTOP_QUEUE_CAPACITY);
         let (open_tx, open_rx) = mpsc::channel::<Result<(), TransportError>>();
         self.write_tx = Some(write_tx);
         self.estop_tx = Some(estop_tx);
@@ -264,7 +294,13 @@ impl BluetoothTransport for SppTransport {
                     }
                     match read_port.read(&mut buf) {
                         Ok(0) => {}
-                        Ok(n) => on_data(&buf[..n]),
+                        Ok(n) => {
+                            if let Err(e) = on_data(&buf[..n]) {
+                                stop.store(true, Ordering::SeqCst);
+                                emit(&on_state, TransportEvent::Error(e));
+                                break;
+                            }
+                        }
                         Err(e) if is_timeout(&e) => {}
                         Err(e) => {
                             emit(&on_state, TransportEvent::Error(TransportError::PortLost(e.to_string())));
@@ -310,29 +346,23 @@ impl BluetoothTransport for SppTransport {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected && !self.stop.load(Ordering::SeqCst)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        if !self.connected {
+        if !self.is_connected() {
             return Err(TransportError::NotConnected);
         }
-        self.write_tx
-            .as_ref()
-            .ok_or(TransportError::NotConnected)?
-            .send(bytes.to_vec())
-            .map_err(|_| TransportError::PortLost("I/O thread stopped".into()))
+        let tx = self.write_tx.as_ref().ok_or(TransportError::NotConnected)?;
+        try_queue_write(tx, bytes)
     }
 
     fn send_estop(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        if !self.connected {
+        if !self.is_connected() {
             return Err(TransportError::NotConnected);
         }
-        self.estop_tx
-            .as_ref()
-            .ok_or(TransportError::NotConnected)?
-            .send(bytes.to_vec())
-            .map_err(|_| TransportError::PortLost("writer thread stopped".into()))
+        let tx = self.estop_tx.as_ref().ok_or(TransportError::NotConnected)?;
+        try_queue_write(tx, bytes)
     }
 
     fn on_data(&mut self, cb: DataCb) {
@@ -373,7 +403,7 @@ fn spp_writer_loop(
 ) {
     while !stop.load(Ordering::SeqCst) {
         // Highest priority: the estop reaches the wire ahead of any queued frame.
-        if let Ok(frame) = estop_rx.try_recv() {
+        if let Some(frame) = take_spp_estop_and_clear_pending(&estop_rx, &write_rx) {
             if let Err(e) = port.write_all(&frame) {
                 emit(&on_state, TransportEvent::Error(TransportError::WriteFailed(e.to_string())));
                 stop.store(true, Ordering::SeqCst);
@@ -411,11 +441,15 @@ fn is_timeout(e: &io::Error) -> bool {
 #[derive(Debug, Clone)]
 pub struct MockConfig {
     pub file: PathBuf,
-    /// Bytes per callback chunk; 1 reproduces split frames byte-by-byte.
+    /// Maximum bytes per callback chunk, capped at 8 KiB; 1 reproduces byte-by-byte splits.
     pub chunk_size: usize,
     /// Delay between chunks, so a mock device behaves like a stream, not a burst.
     pub chunk_delay: Duration,
 }
+
+const MOCK_READ_BUFFER_SIZE: usize = 8 * 1024;
+const MOCK_WRITE_CAPACITY: usize = 2048;
+const MOCK_WRITE_BYTE_CAPACITY: usize = 128 * 1024;
 
 impl MockConfig {
     pub fn new(file: impl Into<PathBuf>) -> Self {
@@ -423,13 +457,20 @@ impl MockConfig {
     }
 }
 
-/// Replays a recorded byte stream, and records everything written to it.
+#[derive(Default)]
+struct MockWriteHistory {
+    entries: VecDeque<Vec<u8>>,
+    bytes: usize,
+    dropped: u64,
+}
+
+/// Replays a recorded byte stream and retains recent writes for inspection.
 pub struct MockTransport {
     config: MockConfig,
     connected: bool,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
-    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    writes: Mutex<MockWriteHistory>,
     on_data: Option<DataCb>,
     on_state: Option<StateCb>,
     name: String,
@@ -443,16 +484,22 @@ impl MockTransport {
             connected: false,
             stop: Arc::new(AtomicBool::new(false)),
             join: None,
-            writes: Arc::new(Mutex::new(Vec::new())),
+            writes: Mutex::new(MockWriteHistory::default()),
             on_data: None,
             on_state: None,
             name,
         }
     }
 
-    /// Bytes written by the upper layer since construction (test assertions / AC-04).
+    /// Recent complete writes, oldest first, limited to 2048 entries and 128 KiB in total.
+    /// Writes exceeding 128 KiB are accepted but omitted from this diagnostic history.
     pub fn writes(&self) -> Vec<Vec<u8>> {
-        self.writes.lock().unwrap().clone()
+        self.writes.lock().unwrap().entries.iter().cloned().collect()
+    }
+
+    /// Number of writes evicted or omitted from diagnostic history since construction.
+    pub fn dropped_write_count(&self) -> u64 {
+        self.writes.lock().unwrap().dropped
     }
 }
 
@@ -472,20 +519,41 @@ impl BluetoothTransport for MockTransport {
         let join = thread::Builder::new()
             .name("mock-io".into())
             .spawn(move || {
-                let bytes = match std::fs::read(&config.file) {
-                    Ok(b) => b,
+                let mut file = match std::fs::File::open(&config.file) {
+                    Ok(file) => file,
                     Err(e) => {
+                        stop.store(true, Ordering::SeqCst);
                         let err = TransportError::OpenFailed(format!("{}: {e}", config.file.display()));
                         on_state(TransportEvent::Error(err));
                         return;
                     }
                 };
                 on_state(TransportEvent::Connected);
-                for chunk in bytes.chunks(config.chunk_size) {
+                let mut chunk = [0; MOCK_READ_BUFFER_SIZE];
+                let chunk_size = config.chunk_size.min(chunk.len());
+                loop {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    on_data(chunk);
+                    let read = match file.read(&mut chunk[..chunk_size]) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            stop.store(true, Ordering::SeqCst);
+                            on_state(TransportEvent::Error(TransportError::PortLost(format!(
+                                "{}: {e}", config.file.display()
+                            ))));
+                            on_state(TransportEvent::Disconnected);
+                            return;
+                        }
+                    };
+                    if let Err(e) = on_data(&chunk[..read]) {
+                        stop.store(true, Ordering::SeqCst);
+                        on_state(TransportEvent::Error(e));
+                        on_state(TransportEvent::Disconnected);
+                        return;
+                    }
                     if !config.chunk_delay.is_zero() {
                         thread::sleep(config.chunk_delay);
                     }
@@ -507,14 +575,27 @@ impl BluetoothTransport for MockTransport {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected && !self.stop.load(Ordering::SeqCst)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        if !self.connected {
+        if !self.is_connected() {
             return Err(TransportError::NotConnected);
         }
-        self.writes.lock().unwrap().push(bytes.to_vec());
+        let mut history = self.writes.lock().unwrap();
+        if bytes.len() > MOCK_WRITE_BYTE_CAPACITY {
+            history.dropped = history.dropped.saturating_add(1);
+            return Ok(());
+        }
+        while history.entries.len() >= MOCK_WRITE_CAPACITY
+            || history.bytes + bytes.len() > MOCK_WRITE_BYTE_CAPACITY
+        {
+            let oldest = history.entries.pop_front().expect("a full history has an entry");
+            history.bytes -= oldest.len();
+            history.dropped = history.dropped.saturating_add(1);
+        }
+        history.bytes += bytes.len();
+        history.entries.push_back(bytes.to_vec());
         Ok(())
     }
 
@@ -980,110 +1061,120 @@ impl BluetoothTransport for SimTransport {
             let send = |frame: &Frame, on_data: &mut Option<DataCb>| {
                 if let Ok(wire) = framing::encode(&frame.encode()) {
                     if let Some(cb) = on_data.as_mut() {
-                        cb(&wire);
+                        cb(&wire)?;
                     }
                 }
+                Ok::<(), TransportError>(())
             };
-            while !stop.load(Ordering::SeqCst) {
-                match rx.recv_timeout(Duration::from_millis(2)) {
-                    Ok(bytes) => {
-                        for frame in deframer.push(&bytes) {
-                            let Ok(req) = frame else { continue };
-                            let Ok(req) = Frame::decode(&req) else { continue };
-                            let key = (req.cmd, req.seq);
-                            // Plan A: same cmd + same seq inside 2 s → replay the cached result.
-                            let cached = if cfg.dedup {
-                                rt.dedup
-                                    .get(&key)
-                                    .filter(|(at, _)| at.elapsed() < Duration::from_secs(2))
-                                    .map(|(_, payload)| payload.clone())
-                            } else {
-                                None
-                            };
-                            let payload = match cached {
-                                Some(payload) => Some(payload),
-                                None => {
-                                    let resp = handle_request(
-                                        &req, &cfg, &values, &pset_ver, &rate, &save_count, &mut rt,
-                                    );
-                                    let encoded = resp.map(|f| f.encode());
-                                    if cfg.dedup {
-                                        if let Some(payload) = &encoded {
-                                            rt.dedup.insert(key, (Instant::now(), payload.clone()));
-                                            if rt.dedup.len() > 512 {
-                                                rt.dedup.retain(|_, (at, _)| {
-                                                    at.elapsed() < Duration::from_secs(2)
-                                                });
+            let result = (|| {
+                while !stop.load(Ordering::SeqCst) {
+                    match rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(bytes) => {
+                            for frame in deframer.push(&bytes) {
+                                let Ok(req) = frame else { continue };
+                                let Ok(req) = Frame::decode(&req) else { continue };
+                                let key = (req.cmd, req.seq);
+                                // Plan A: same cmd + same seq inside 2 s → replay the cached result.
+                                let cached = if cfg.dedup {
+                                    rt.dedup
+                                        .get(&key)
+                                        .filter(|(at, _)| at.elapsed() < Duration::from_secs(2))
+                                        .map(|(_, payload)| payload.clone())
+                                } else {
+                                    None
+                                };
+                                let payload = match cached {
+                                    Some(payload) => Some(payload),
+                                    None => {
+                                        let resp = handle_request(
+                                            &req, &cfg, &values, &pset_ver, &rate, &save_count, &mut rt,
+                                        );
+                                        let encoded = resp.map(|f| f.encode());
+                                        if cfg.dedup {
+                                            if let Some(payload) = &encoded {
+                                                rt.dedup.insert(key, (Instant::now(), payload.clone()));
+                                                if rt.dedup.len() > 512 {
+                                                    rt.dedup.retain(|_, (at, _)| {
+                                                        at.elapsed() < Duration::from_secs(2)
+                                                    });
+                                                }
                                             }
                                         }
+                                        encoded
                                     }
-                                    encoded
-                                }
-                            };
-                            if let Some(payload) = payload {
-                                if cfg.drop_first_response == Some(req.cmd) && !rt.dropped {
-                                    rt.dropped = true;
-                                    continue;
-                                }
-                                if !cfg.latency.is_zero() {
-                                    thread::sleep(cfg.latency);
-                                }
-                                if let Ok(frame) = Frame::decode(&payload) {
-                                    send(&frame, &mut on_data);
-                                }
-                            }
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-
-                if let Some(at) = rt.calib_at {
-                    if Instant::now() >= at {
-                        rt.calib_at = None;
-                        if let Ok(done) = Frame::device(CMD_CALIB_DONE, vec![0, 0x07]) {
-                            send(&done, &mut on_data);
-                        }
-                    }
-                }
-
-                if cfg.auto_telemetry && Instant::now() >= next_hb {
-                    next_hb = Instant::now() + Duration::from_secs(1);
-                    if let Ok(hb) = Frame::device(
-                        protocol::CMD_HEARTBEAT,
-                        protocol::encode_heartbeat(protocol::Heartbeat { state: cfg.state }),
-                    ) {
-                        send(&hb, &mut on_data);
-                    }
-                }
-
-                let hz = *rate.lock().unwrap();
-                let period = Duration::from_millis((1000 / hz.max(1) as u64).max(1));
-                if cfg.auto_telemetry {
-                    // The receive loop is limited by the OS timer granularity (~15.6 ms on
-                    // Windows), so catch up on every due tick. Timestamps follow the schedule,
-                    // which keeps the average cadence exactly SET_RATE (10 s @100 Hz ≈ 1000).
-                    let mut emitted = 0;
-                    while Instant::now() >= next_tick && emitted < 16 {
-                        let tick_at = next_tick;
-                        next_tick += period;
-                        emitted += 1;
-                        let tick_ms = tick_at.duration_since(started).as_millis() as u32;
-                        let t = tick_at.duration_since(started).as_secs_f64();
-                        for ch in &cfg.telemetry_channels {
-                            let Some(values_ch) = sim_channel(*ch, t) else { continue };
-                            let tel = protocol::Telemetry { ch: *ch, ts_ms: tick_ms, values: values_ch };
-                            if let Ok(payload) = tel.encode() {
-                                if let Ok(dev) = Frame::device(protocol::CMD_TELEMETRY, payload) {
-                                    send(&dev, &mut on_data);
+                                };
+                                if let Some(payload) = payload {
+                                    if cfg.drop_first_response == Some(req.cmd) && !rt.dropped {
+                                        rt.dropped = true;
+                                        continue;
+                                    }
+                                    if !cfg.latency.is_zero() {
+                                        thread::sleep(cfg.latency);
+                                    }
+                                    if let Ok(frame) = Frame::decode(&payload) {
+                                        send(&frame, &mut on_data)?;
+                                    }
                                 }
                             }
                         }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    if emitted == 16 {
-                        // Long stall (e.g. debugger breakpoint): drop the backlog, don't burst.
-                        next_tick = Instant::now() + period;
+
+                    if let Some(at) = rt.calib_at {
+                        if Instant::now() >= at {
+                            rt.calib_at = None;
+                            if let Ok(done) = Frame::device(CMD_CALIB_DONE, vec![0, 0x07]) {
+                                send(&done, &mut on_data)?;
+                            }
+                        }
                     }
+
+                    if cfg.auto_telemetry && Instant::now() >= next_hb {
+                        next_hb = Instant::now() + Duration::from_secs(1);
+                        if let Ok(hb) = Frame::device(
+                            protocol::CMD_HEARTBEAT,
+                            protocol::encode_heartbeat(protocol::Heartbeat { state: cfg.state }),
+                        ) {
+                            send(&hb, &mut on_data)?;
+                        }
+                    }
+
+                    let hz = *rate.lock().unwrap();
+                    let period = Duration::from_millis((1000 / hz.max(1) as u64).max(1));
+                    if cfg.auto_telemetry {
+                        // The receive loop is limited by the OS timer granularity (~15.6 ms on
+                        // Windows), so catch up on every due tick. Timestamps follow the schedule,
+                        // which keeps the average cadence exactly SET_RATE (10 s @100 Hz ≈ 1000).
+                        let mut emitted = 0;
+                        while Instant::now() >= next_tick && emitted < 16 {
+                            let tick_at = next_tick;
+                            next_tick += period;
+                            emitted += 1;
+                            let tick_ms = tick_at.duration_since(started).as_millis() as u32;
+                            let t = tick_at.duration_since(started).as_secs_f64();
+                            for ch in &cfg.telemetry_channels {
+                                let Some(values_ch) = sim_channel(*ch, t) else { continue };
+                                let tel = protocol::Telemetry { ch: *ch, ts_ms: tick_ms, values: values_ch };
+                                if let Ok(payload) = tel.encode() {
+                                    if let Ok(dev) = Frame::device(protocol::CMD_TELEMETRY, payload) {
+                                        send(&dev, &mut on_data)?;
+                                    }
+                                }
+                            }
+                        }
+                        if emitted == 16 {
+                            // Long stall (e.g. debugger breakpoint): drop the backlog, don't burst.
+                            next_tick = Instant::now() + period;
+                        }
+                    }
+                }
+                Ok::<(), TransportError>(())
+            })();
+            stop.store(true, Ordering::SeqCst);
+            if let Err(error) = result {
+                if let Some(cb) = on_state.as_mut() {
+                    cb(TransportEvent::Error(error));
                 }
             }
             if let Some(cb) = on_state.as_mut() {
@@ -1107,12 +1198,12 @@ impl BluetoothTransport for SimTransport {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected && !self.stop.load(Ordering::SeqCst)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         match &self.tx {
-            Some(tx) if self.connected => tx
+            Some(tx) if self.is_connected() => tx
                 .send(bytes.to_vec())
                 .map_err(|e| TransportError::WriteFailed(e.to_string())),
             _ => Err(TransportError::NotConnected),
@@ -1180,7 +1271,10 @@ mod tests {
         let mut t = MockTransport::new(cfg);
         let (tx, rx) = channel::<Vec<u8>>();
         let (stx, srx) = channel::<TransportEvent>();
-        t.on_data(Box::new(move |b| tx.send(b.to_vec()).unwrap()));
+        t.on_data(Box::new(move |b| {
+            tx.send(b.to_vec()).unwrap();
+            Ok(())
+        }));
         t.on_state(Box::new(move |e| {
             let _ = stx.send(e);
         }));
@@ -1197,17 +1291,134 @@ mod tests {
     }
 
     #[test]
+    fn mock_caps_large_configured_chunks_at_the_fixed_buffer_size() {
+        let data: Vec<u8> = (0..=255).cycle().take(MOCK_READ_BUFFER_SIZE * 3 + 17).collect();
+        let (_dir, path) = temp_stream(&data);
+        let mut cfg = MockConfig::new(path);
+        cfg.chunk_size = usize::MAX;
+        cfg.chunk_delay = Duration::ZERO;
+        let mut transport = MockTransport::new(cfg);
+        let (tx, rx) = channel();
+        transport.on_data(Box::new(move |chunk| {
+            assert!(chunk.len() <= MOCK_READ_BUFFER_SIZE);
+            tx.send(chunk.to_vec()).unwrap();
+            Ok(())
+        }));
+        transport.on_state(Box::new(|_| {}));
+        transport.connect().unwrap();
+        let actual: Vec<u8> = rx.iter().flatten().collect();
+        assert_eq!(actual, data);
+        assert!(transport.is_connected(), "EOF keeps mock transport connected");
+        transport.disconnect();
+    }
+
+    #[test]
+    fn mock_reads_later_chunks_from_the_file_during_replay() {
+        let (_dir, path) = temp_stream(b"first part");
+        let mut cfg = MockConfig::new(&path);
+        cfg.chunk_size = 5;
+        cfg.chunk_delay = Duration::ZERO;
+        let mut transport = MockTransport::new(cfg);
+        let (tx, rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let mut first = true;
+        transport.on_data(Box::new(move |chunk| {
+            tx.send(chunk.to_vec()).unwrap();
+            if first {
+                first = false;
+                resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            Ok(())
+        }));
+        transport.on_state(Box::new(|_| {}));
+        transport.connect().unwrap();
+        let mut actual = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b" appended").unwrap();
+        file.sync_all().unwrap();
+        resume_tx.send(()).unwrap();
+        actual.extend(rx.iter().flatten());
+        assert_eq!(actual, b"first part appended");
+        transport.disconnect();
+    }
+
+    #[test]
+    fn mock_callback_failure_stops_replay_and_reports_disconnect() {
+        let (_dir, path) = temp_stream(b"more than one chunk");
+        let mut cfg = MockConfig::new(path);
+        cfg.chunk_size = 1;
+        cfg.chunk_delay = Duration::ZERO;
+        let mut transport = MockTransport::new(cfg);
+        let calls = Arc::new(AtomicU32::new(0));
+        let callback_calls = calls.clone();
+        transport.on_data(Box::new(move |_| {
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            Err(TransportError::PortLost("upstream queue is full".into()))
+        }));
+        let (tx, rx) = channel();
+        transport.on_state(Box::new(move |event| { tx.send(event).unwrap(); }));
+        transport.connect().unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), TransportEvent::Connected));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), TransportEvent::Error(TransportError::PortLost(_))));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), TransportEvent::Disconnected));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!transport.is_connected());
+        assert!(matches!(transport.write(b"ignored"), Err(TransportError::NotConnected)));
+        transport.disconnect();
+    }
+
+    #[test]
     fn mock_records_writes_and_refuses_when_not_connected() {
         let (_dir, path) = temp_stream(b"");
         let mut t = MockTransport::new(MockConfig::new(path));
         assert!(matches!(t.write(b"x"), Err(TransportError::NotConnected)));
-        t.on_data(Box::new(|_| {}));
+        t.on_data(Box::new(|_| Ok(())));
         t.on_state(Box::new(|_| {}));
         t.connect().unwrap();
         t.write(b"abc").unwrap();
         t.write(b"def").unwrap();
         assert_eq!(t.writes(), vec![b"abc".to_vec(), b"def".to_vec()]);
         t.disconnect();
+    }
+
+    #[test]
+    fn mock_write_history_retains_the_most_recent_entries() {
+        let (_dir, path) = temp_stream(b"");
+        let mut transport = MockTransport::new(MockConfig::new(path));
+        transport.on_data(Box::new(|_| Ok(())));
+        transport.on_state(Box::new(|_| {}));
+        transport.connect().unwrap();
+        for value in 0..MOCK_WRITE_CAPACITY + 3 {
+            transport.write(&(value as u32).to_be_bytes()).unwrap();
+        }
+        let expected: Vec<Vec<u8>> = (3..MOCK_WRITE_CAPACITY + 3)
+            .map(|value| (value as u32).to_be_bytes().to_vec())
+            .collect();
+        assert_eq!(transport.writes(), expected);
+        assert_eq!(transport.dropped_write_count(), 3);
+        transport.disconnect();
+    }
+
+    #[test]
+    fn mock_write_history_enforces_the_byte_budget_and_preserves_complete_writes() {
+        let (_dir, path) = temp_stream(b"");
+        let mut transport = MockTransport::new(MockConfig::new(path));
+        transport.on_data(Box::new(|_| Ok(())));
+        transport.on_state(Box::new(|_| {}));
+        transport.connect().unwrap();
+        transport.write(&vec![1; MOCK_WRITE_BYTE_CAPACITY / 2]).unwrap();
+        let recent = vec![2; MOCK_WRITE_BYTE_CAPACITY / 2];
+        transport.write(&recent).unwrap();
+        transport.write(b"latest").unwrap();
+        assert_eq!(transport.writes(), vec![recent, b"latest".to_vec()]);
+        assert_eq!(transport.dropped_write_count(), 1);
+
+        let retained = transport.writes();
+        transport.write(&vec![3; MOCK_WRITE_BYTE_CAPACITY + 1]).unwrap();
+        assert_eq!(transport.writes(), retained);
+        assert_eq!(transport.dropped_write_count(), 2);
+        assert!(transport.is_connected(), "omitting diagnostic history does not fail a write");
+        transport.disconnect();
     }
 
     #[test]
@@ -1218,7 +1429,10 @@ mod tests {
         let mut boxed: Box<dyn BluetoothTransport> =
             create(TransportKind::Mock { config: MockConfig::new(path) });
         let (tx, rx) = channel::<Vec<u8>>();
-        boxed.on_data(Box::new(move |b| tx.send(b.to_vec()).unwrap()));
+        boxed.on_data(Box::new(move |b| {
+            tx.send(b.to_vec()).unwrap();
+            Ok(())
+        }));
         boxed.on_state(Box::new(|_| {}));
         boxed.connect().unwrap();
         let got: Vec<u8> = (0..5).filter_map(|_| rx.recv_timeout(Duration::from_millis(300)).ok()).flatten().collect();
@@ -1230,7 +1444,7 @@ mod tests {
     fn spp_reports_error_for_nonexistent_port() {
         let mut t = SppTransport::new("COM_DOES_NOT_EXIST_9999", SerialParams { connect_timeout: Duration::from_secs(2), ..Default::default() });
         let (tx, rx) = channel::<TransportEvent>();
-        t.on_data(Box::new(|_| {}));
+        t.on_data(Box::new(|_| Ok(())));
         t.on_state(Box::new(move |e| {
             let _ = tx.send(e);
         }));
@@ -1252,6 +1466,39 @@ mod tests {
     }
 
     #[test]
+    fn bounded_write_queue_reports_full_closed_and_oversized_writes() {
+        assert_eq!(WRITE_QUEUE_CAPACITY, 32);
+        assert_eq!(ESTOP_QUEUE_CAPACITY, 8);
+        let (tx, rx) = mpsc::sync_channel(1);
+        try_queue_write(&tx, b"first").unwrap();
+        let error = try_queue_write(&tx, b"second").unwrap_err();
+        assert!(matches!(error, TransportError::WriteFailed(message) if message.contains("full")));
+        assert_eq!(rx.try_recv().unwrap(), b"first");
+
+        let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+        drop(closed_rx);
+        assert!(matches!(try_queue_write(&closed_tx, b"closed"), Err(TransportError::PortLost(_))));
+
+        let (sized_tx, sized_rx) = mpsc::sync_channel(1);
+        let too_large = vec![0; MAX_WRITE_SIZE + 1];
+        assert!(matches!(try_queue_write(&sized_tx, &too_large), Err(TransportError::WriteFailed(_))));
+        assert!(matches!(sized_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn spp_estop_selection_discards_pending_normal_frames() {
+        let (write_tx, write_rx) = mpsc::sync_channel(4);
+        let (estop_tx, estop_rx) = mpsc::sync_channel(2);
+        write_tx.send(b"old motion 1".to_vec()).unwrap();
+        write_tx.send(b"old motion 2".to_vec()).unwrap();
+        estop_tx.send(b"urgent estop".to_vec()).unwrap();
+
+        assert_eq!(take_spp_estop_and_clear_pending(&estop_rx, &write_rx).unwrap(), b"urgent estop");
+        assert!(matches!(write_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(estop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
     fn sim_answers_hello_and_set_through_the_wire() {
         use protocol::{Frame, CMD_HELLO, CMD_SET, ResultCode};
         let mut cfg = SimConfig::new("unit");
@@ -1261,6 +1508,7 @@ mod tests {
         let (tx, rx) = channel::<Vec<u8>>();
         t.on_data(Box::new(move |b| {
             let _ = tx.send(b.to_vec());
+            Ok(())
         }));
         t.connect().expect("connect");
         let hello = Frame::request(CMD_HELLO, 1, Vec::new()).unwrap();
@@ -1289,6 +1537,35 @@ mod tests {
         assert_eq!(resp.result, Some(ResultCode::Accepted));
         assert!((t.values()["POS_KP"].value - 3.5).abs() < 1e-6);
         t.disconnect();
+    }
+
+    #[test]
+    fn sim_callback_failure_stops_responses_and_telemetry() {
+        for auto_telemetry in [false, true] {
+            let mut cfg = SimConfig::new("callback-failure");
+            cfg.auto_telemetry = auto_telemetry;
+            let mut transport = SimTransport::new(cfg);
+            let calls = Arc::new(AtomicU32::new(0));
+            let callback_calls = calls.clone();
+            transport.on_data(Box::new(move |_| {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                Err(TransportError::PortLost("upstream queue is full".into()))
+            }));
+            let (tx, rx) = channel();
+            transport.on_state(Box::new(move |event| { tx.send(event).unwrap(); }));
+            transport.connect().unwrap();
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), TransportEvent::Connected));
+            if !auto_telemetry {
+                let request = protocol::Frame::request(protocol::CMD_HELLO, 1, Vec::new()).unwrap();
+                transport.write(&framing::encode(&request.encode()).unwrap()).unwrap();
+            }
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), TransportEvent::Error(TransportError::PortLost(_))));
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), TransportEvent::Disconnected));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(!transport.is_connected());
+            assert!(matches!(transport.write(b"ignored"), Err(TransportError::NotConnected)));
+            transport.disconnect();
+        }
     }
 
     #[test]

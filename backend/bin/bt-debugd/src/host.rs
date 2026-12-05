@@ -13,7 +13,7 @@ use crate::settings::Performance;
 use device::DeviceState;
 use gate::Gate;
 use pdef::ModelTable;
-use protocol::{Frame, CMD_CALIB_DONE, CMD_ESTOP, CMD_TELEMETRY};
+use protocol::{Frame, CMD_CALIB_DONE, CMD_ESTOP, CMD_HEARTBEAT, CMD_STATE, CMD_TELEMETRY};
 use pdef::ActiveProfile;
 use serde::Serialize;
 use serde_json::{json, Value as Json};
@@ -26,7 +26,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::{interval_at, MissedTickBehavior};
+
+const HOST_COMMAND_QUEUE_CAPACITY: usize = 64;
+const HOST_URGENT_QUEUE_CAPACITY: usize = 16;
+const HOST_PUSH_QUEUE_CAPACITY: usize = 256;
+const HOST_CRITICAL_PUSH_QUEUE_CAPACITY: usize = 64;
+const TELEMETRY_BATCH_CAPACITY: usize = 4096;
 
 /// One sample inside a telemetry batch. `illegal` is the upstream 2001 marker; the raw value is
 /// always kept (V1, AC-01).
@@ -60,8 +67,6 @@ enum HostCmd {
     SaveFlash(oneshot::Sender<HostResult>),
     Push(Frame),
     LinkUp(bool),
-    FlushTelemetry,
-    Tick,
 
     // -- v1.3 actions (contract §2). Every one of them runs on this actor thread, so a motion
     // command can never overlap another device request, and the capability gate at the single
@@ -95,13 +100,156 @@ struct AutoRun {
     pending: Vec<TuneCommand>,
 }
 
+/// Serializes stop ingress, command enqueue and the last send-time cancellation check.
+/// An in-flight transport write cannot be recalled; neither can bytes already on the wire.
+/// A request already awaiting a reply finishes its current attempt before the actor serves the
+/// urgent lane (bounded by that attempt's configured timeout, not the entire batch/retry budget).
+#[derive(Default)]
+struct Safety {
+    state: Mutex<SafetyState>,
+}
+
+#[derive(Default)]
+struct SafetyState {
+    generation: u64,
+    pending_stops: u64,
+    generation_before_pending_stops: Option<u64>,
+    pending_safety_pushes: u64,
+    latest_safety_push: Option<SafetyPush>,
+    pending_link_down: Option<(u64, u64)>,
+}
+
+struct SafetyPush {
+    generation: u64,
+    frame: Frame,
+}
+
+impl Safety {
+    fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
+    }
+
+    fn complete_stops_count(&self, count: u64) {
+        let mut state = self.state.lock().unwrap();
+        Self::complete_stops(&mut state, count);
+    }
+
+    fn begin_stop(state: &mut SafetyState) -> u64 {
+        if state.pending_stops == 0 {
+            state.generation_before_pending_stops = Some(state.generation);
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.pending_stops = state.pending_stops.saturating_add(1);
+        state.generation
+    }
+
+    fn complete_stops(state: &mut SafetyState, count: u64) {
+        state.pending_stops = state.pending_stops.saturating_sub(count);
+        if state.pending_stops == 0 {
+            state.generation_before_pending_stops = None;
+        }
+    }
+
+    fn take_control(&self) -> Option<Queued> {
+        let mut state = self.state.lock().unwrap();
+        // Apply the retained fault and link-loss reports in ingress order. A later link loss
+        // must finish in Disconnected after publishing an earlier fault's reason.
+        let link_down_first = match (&state.latest_safety_push, state.pending_link_down) {
+            (Some(push), Some((generation, _))) => {
+                generation.wrapping_sub(push.generation) > u64::MAX / 2
+            }
+            (None, _) => true,
+            _ => false,
+        };
+        if link_down_first {
+            if let Some((generation, count)) = state.pending_link_down.take() {
+                return Some(Queued { generation, cmd: HostCmd::LinkUp(false), stop_count: count });
+            }
+        }
+        let push = state.latest_safety_push.take()?;
+        let count = std::mem::take(&mut state.pending_safety_pushes);
+        Some(Queued { generation: push.generation, cmd: HostCmd::Push(push.frame), stop_count: count })
+    }
+
+    fn control_queue_len(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        usize::from(state.latest_safety_push.is_some()) + usize::from(state.pending_link_down.is_some())
+    }
+}
+
+struct Queued {
+    generation: u64,
+    cmd: HostCmd,
+    stop_count: u64,
+}
+
+enum ActorWake {
+    SafetySignal(Result<(), watch::error::RecvError>),
+    Urgent(Queued),
+    Normal(Queued),
+    Push(Queued),
+    FlushTelemetry,
+    Tick,
+}
+
+impl HostCmd {
+    fn is_state_report(&self) -> bool {
+        matches!(self, Self::Push(frame) if matches!(frame.cmd, CMD_STATE | CMD_HEARTBEAT))
+    }
+
+    fn is_push(&self) -> bool {
+        matches!(self, Self::Push(_))
+    }
+
+    /// Conservative: any queued write can be a trigger/reset in a model's parameter table.
+    fn invalidated_by_stop(&self) -> bool {
+        matches!(self,
+            Self::Write { .. } | Self::WriteGroup { .. } | Self::WriteServos { .. }
+            | Self::ZeroCalib { .. } | Self::SaveFlash(_) | Self::ReconcileVersion(_)
+            | Self::MotorCtrl { .. } | Self::ServoCtrl { .. } | Self::ChassisMove { .. }
+            | Self::SetReportRate { .. } | Self::SubscribeTelemetry { .. }
+            | Self::Autotune { op: AutotuneOp::Start { .. } | AutotuneOp::Commit { .. } | AutotuneOp::Cancel, .. })
+    }
+
+    fn reject_stale(self) {
+        let reply = match self {
+            Self::Write { reply, .. } | Self::WriteGroup { reply, .. }
+            | Self::WriteServos { reply, .. } | Self::ZeroCalib { reply, .. }
+            | Self::MotorCtrl { reply, .. } | Self::ServoCtrl { reply, .. }
+            | Self::ChassisMove { reply, .. } | Self::Autotune { reply, .. }
+            | Self::SetReportRate { reply, .. } | Self::SubscribeTelemetry { reply, .. }
+            | Self::SaveFlash(reply) | Self::ReconcileVersion(reply) => reply,
+            _ => unreachable!("only invalidated commands have a rejection reply"),
+        };
+        let _ = reply.send(Err(OpsError::new(errors::DEVICE_BUSY, "安全停止：排队中的旧下发指令已丢弃")));
+    }
+}
+
 /// Cloneable handle used by the server, pipeline and watchdog.
 #[derive(Clone)]
 pub struct HostHandle {
-    tx: mpsc::UnboundedSender<HostCmd>,
+    tx: mpsc::Sender<Queued>,
+    urgent: mpsc::Sender<Queued>,
+    push_tx: mpsc::Sender<Queued>,
+    critical_push_tx: mpsc::Sender<Queued>,
+    safety_signal: watch::Sender<u64>,
+    safety: Arc<Safety>,
+    push_dropped: Arc<AtomicU64>,
+    safety_push_coalesced: Arc<AtomicU64>,
     last_rx_ms: Arc<AtomicU64>,
     link_up: Arc<std::sync::atomic::AtomicBool>,
     info: Arc<HostInfo>,
+}
+
+/// Admission result for a decoded device push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushAdmission {
+    Queued,
+    SafetyStopQueued,
+    Dropped,
+    /// A critical state/calibration event could not be admitted. The caller must fail the link.
+    Overloaded,
+    Closed,
 }
 
 /// Immutable bits shared with the server (table, paths, performance).
@@ -116,11 +264,42 @@ pub struct HostInfo {
 }
 
 impl HostHandle {
+    fn command_generation(&self, safety: &SafetyState) -> u64 {
+        safety.generation_before_pending_stops.unwrap_or(safety.generation)
+    }
+
+    fn enqueue(&self, cmd: HostCmd) -> Result<(), OpsError> {
+        let stop = matches!(cmd, HostCmd::Estop { .. });
+        let mut safety = self.safety.state.lock().unwrap();
+        // Commands enqueued while a stop is awaiting actor service belong to the prior epoch:
+        // they must not be rebased and sent immediately after the stop completes.
+        let generation = if stop {
+            safety.generation.wrapping_add(1)
+        } else {
+            self.command_generation(&safety)
+        };
+        let queue = if stop { &self.urgent } else { &self.tx };
+        match queue.try_send(Queued { generation, cmd, stop_count: u64::from(stop) }) {
+            Ok(()) => {
+                if stop {
+                    let admitted_generation = Safety::begin_stop(&mut safety);
+                    debug_assert_eq!(admitted_generation, generation);
+                }
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err(OpsError::new(
+                errors::DEVICE_BUSY,
+                if stop { "安全停止队列已满，请稍后重试" } else { "会话请求队列已满，请稍后重试" },
+            )),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(OpsError::new(errors::NOT_CONNECTED, "会话服务已停止"))
+            }
+        }
+    }
+
     async fn ask(&self, make: impl FnOnce(oneshot::Sender<HostResult>) -> HostCmd) -> HostResult {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(make(tx)).is_err() {
-            return Err(OpsError::new(errors::NOT_CONNECTED, "会话服务已停止"));
-        }
+        self.enqueue(make(tx))?;
         match rx.await {
             Ok(result) => result,
             Err(_) => Err(OpsError::new(errors::NOT_CONNECTED, "会话服务已停止")),
@@ -191,8 +370,52 @@ impl HostHandle {
         self.ask(HostCmd::SaveFlash).await
     }
 
-    pub fn push(&self, frame: Frame) {
-        let _ = self.tx.send(HostCmd::Push(frame));
+    pub fn push(&self, frame: Frame) -> PushAdmission {
+        if is_safety_stop(&frame) {
+            if self.safety_signal.is_closed() {
+                return PushAdmission::Closed;
+            }
+            let mut safety = self.safety.state.lock().unwrap();
+            let previous = safety.latest_safety_push.take();
+            let generation = Safety::begin_stop(&mut safety);
+            let frame = if let Some(mut pending) = previous {
+                self.safety_push_coalesced.fetch_add(1, Ordering::Relaxed);
+                pending.generation = generation;
+                // A heartbeat carries fault state but no reason. Preserve a queued STATE report
+                // so the actor can still publish the device's latched-stop reason to clients.
+                if pending.frame.cmd == CMD_STATE && frame.cmd == CMD_HEARTBEAT {
+                    pending.frame
+                } else {
+                    frame
+                }
+            } else {
+                frame
+            };
+            safety.pending_safety_pushes = safety.pending_safety_pushes.saturating_add(1);
+            safety.latest_safety_push = Some(SafetyPush { generation, frame });
+            // The one-slot state is authoritative. The signal only wakes the actor.
+            let _ = self.safety_signal.send(generation);
+            return PushAdmission::SafetyStopQueued;
+        }
+
+        let safety = self.safety.state.lock().unwrap();
+        let generation = self.command_generation(&safety);
+        let telemetry = frame.cmd == CMD_TELEMETRY;
+        let queue = if telemetry { &self.push_tx } else { &self.critical_push_tx };
+        match queue.try_send(Queued { generation, cmd: HostCmd::Push(frame), stop_count: 0 }) {
+            Ok(()) => PushAdmission::Queued,
+            Err(mpsc::error::TrySendError::Full(_)) if telemetry => {
+                self.push_dropped.fetch_add(1, Ordering::Relaxed);
+                PushAdmission::Dropped
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                drop(safety);
+                self.push_dropped.fetch_add(1, Ordering::Relaxed);
+                let _ = self.set_link(false);
+                PushAdmission::Overloaded
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => PushAdmission::Closed,
+        }
     }
 
     // -- v1.3 actions (contract §2) ---------------------------------------------------------
@@ -227,9 +450,29 @@ impl HostHandle {
         self.ask(move |reply| HostCmd::Autotune { op, reply }).await
     }
 
-    pub fn set_link(&self, up: bool) {
-        self.link_up.store(up, Ordering::Relaxed);
-        let _ = self.tx.send(HostCmd::LinkUp(up));
+    pub fn set_link(&self, up: bool) -> Result<(), OpsError> {
+        if up {
+            self.link_up.store(true, Ordering::Relaxed);
+            Ok(())
+        } else {
+            self.link_up.store(false, Ordering::Relaxed);
+            if self.safety_signal.is_closed() {
+                return Err(OpsError::new(errors::NOT_CONNECTED, "会话服务已停止"));
+            }
+            let mut safety = self.safety.state.lock().unwrap();
+            if safety.pending_link_down.is_some() {
+                return Ok(());
+            }
+            let generation = Safety::begin_stop(&mut safety);
+            safety.pending_link_down = Some((generation, 1));
+            let _ = self.safety_signal.send(generation);
+            Ok(())
+        }
+    }
+
+    /// Called only for valid, physical frames, before matching replies or queuing pushes.
+    pub(crate) fn mark_rx(&self) {
+        self.last_rx_ms.store(now_ms(), Ordering::Relaxed);
     }
 
     pub fn last_rx_age(&self) -> Duration {
@@ -245,6 +488,40 @@ impl HostHandle {
     pub fn info(&self) -> Arc<HostInfo> {
         self.info.clone()
     }
+
+    pub fn normal_queue_len(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
+    pub fn normal_queue_capacity(&self) -> usize {
+        self.tx.max_capacity()
+    }
+
+    pub fn urgent_queue_len(&self) -> usize {
+        self.urgent.max_capacity() - self.urgent.capacity() + self.safety.control_queue_len()
+    }
+
+    pub fn urgent_queue_capacity(&self) -> usize {
+        self.urgent.max_capacity() + 2
+    }
+
+    pub fn push_queue_len(&self) -> usize {
+        self.push_tx.max_capacity() - self.push_tx.capacity()
+            + self.critical_push_tx.max_capacity() - self.critical_push_tx.capacity()
+    }
+
+    pub fn push_queue_capacity(&self) -> usize {
+        self.push_tx.max_capacity() + self.critical_push_tx.max_capacity()
+    }
+
+    pub fn push_dropped(&self) -> u64 {
+        self.push_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Number of device-stop frames coalesced into the one-slot safety lane.
+    pub fn safety_push_coalesced(&self) -> u64 {
+        self.safety_push_coalesced.load(Ordering::Relaxed)
+    }
 }
 
 struct Actor {
@@ -257,7 +534,9 @@ struct Actor {
     model: String,
     business: Vec<String>,
     pset_dir: Option<PathBuf>,
-    last_rx_ms: Arc<AtomicU64>,
+    safety: Arc<Safety>,
+    /// Fixed for the entire current operation, including newly-created batch/tuner senders.
+    generation: u64,
     telemetry: Vec<TelemetrySample>,
     telemetry_tick: u64,
     /// Last raw device timestamp + completed 2^32 wraps (u32 wraps every ~49.7 days).
@@ -283,34 +562,42 @@ impl Actor {
     /// The two independent write halves one request pair needs (one for the frame, one for the
     /// read-back).
     fn senders(&self) -> (WireSender, WireSender) {
-        let a = self.device.clone();
-        let b = self.device.clone();
-        let ma = self.metrics.clone();
-        let mb = self.metrics.clone();
-        (
-            Box::new(move |w: &[u8]| {
-                tracing::debug!(target: "wire", dir = "tx", hex = %hex(w), len = w.len(), "frame");
-                let out = a.lock().unwrap().write(w).map_err(|e| e.to_string());
-                // Count only bytes that actually reached the link, so `/metrics` (AC-23) shows
-                // real TX volume; `bytes_rx` is counted in the pipeline for the same reason.
-                if out.is_ok() {
-                    Metrics::inc(&ma.bytes_tx, w.len() as u64);
-                }
-                out
-            }) as WireSender,
-            Box::new(move |w: &[u8]| {
-                tracing::debug!(target: "wire", dir = "tx", hex = %hex(w), len = w.len(), "frame");
-                let out = b.lock().unwrap().write(w).map_err(|e| e.to_string());
-                if out.is_ok() {
-                    Metrics::inc(&mb.bytes_tx, w.len() as u64);
-                }
-                out
-            }) as WireSender,
-        )
+        (self.wire_sender(false), self.wire_sender(false))
     }
 
-    fn mark_rx(&self) {
-        self.last_rx_ms.store(now_ms(), Ordering::Relaxed);
+    fn wire_sender(&self, estop: bool) -> WireSender {
+        let dev = self.device.clone();
+        let metrics = self.metrics.clone();
+        let safety = self.safety.clone();
+        let generation = self.generation;
+        Box::new(move |w| {
+            // Keep the check and write atomic with stop ingress. This also bars retries,
+            // readbacks, version/Flash writes and the next servo in an existing operation.
+            let current = safety.state.lock().unwrap();
+            if current.generation != generation {
+                return Err("安全停止：旧操作已取消，不再下发或重试".into());
+            }
+            tracing::debug!(target: "wire", dir = "tx", estop, hex = %hex(w), len = w.len(), "frame");
+            let mut rt = dev.lock().unwrap();
+            let result = if estop { rt.write_estop(w) } else { rt.write(w) }.map_err(|e| e.to_string());
+            if result.is_ok() {
+                Metrics::inc(&metrics.bytes_tx, w.len() as u64);
+            }
+            result
+        })
+    }
+
+    fn cancelled(&self) -> bool {
+        self.safety.generation() != self.generation
+    }
+
+    fn discard_autotune(&mut self) {
+        // MotionTuner::cancel emits baseline rollback writes. Safety cancellation must NOT.
+        if let Some(run) = self.autotune.take() {
+            tracing::warn!(target: "audit", run_id = run.run_id, "autotune discarded by safety stop; no rollback");
+        }
+        self.calib_deadline = None;
+        self.session.keepalive.set_motion(false);
     }
 
     fn emit(&self, event: ServerEvent) {
@@ -319,17 +606,8 @@ impl Actor {
 
     /// The `0x31` write path (contract §4 rule 3): highest priority at the transport, so an estop
     /// never waits behind queued motion frames.
-    fn estop_sender(&self) -> impl FnMut(&[u8]) -> Result<(), String> {
-        let dev = self.device.clone();
-        let metrics = self.metrics.clone();
-        move |w: &[u8]| {
-            tracing::debug!(target: "wire", dir = "tx", estop = true, hex = %hex(w), len = w.len(), "frame");
-            let out = dev.lock().unwrap().write_estop(w).map_err(|e| e.to_string());
-            if out.is_ok() {
-                Metrics::inc(&metrics.bytes_tx, w.len() as u64);
-            }
-            out
-        }
+    fn estop_sender(&self) -> WireSender {
+        self.wire_sender(true)
     }
 
     /// Publish the profile for the model the device just reported.
@@ -462,6 +740,10 @@ impl Actor {
     /// tuner stops asking for anything (it may chain, e.g. write → read back → next step).
     async fn pump_autotune(&mut self) {
         loop {
+            if self.cancelled() {
+                self.discard_autotune();
+                return;
+            }
             let Some(run) = self.autotune.as_mut() else { return };
             if run.pending.is_empty() {
                 return;
@@ -469,6 +751,10 @@ impl Actor {
             let commands = std::mem::take(&mut run.pending);
             for cmd in commands {
                 let accepted = self.exec_tune_command(&cmd).await;
+                if self.cancelled() {
+                    self.discard_autotune();
+                    return;
+                }
                 if let Some(run) = self.autotune.as_mut() {
                     let more = run.tuner.on_result(&cmd, accepted);
                     run.pending.extend(more);
@@ -647,9 +933,18 @@ impl Actor {
                 continue;
             }
             let pair = store::SlotPair::for_base(&dir.join("set"));
-            match store::load(&pair, store::SCHEMA_VERSION, None) {
-                Ok(outcome) => match outcome.payload.map(serde_json::from_value::<ParamSet>) {
-                    Some(Ok(set)) => {
+            match store::load_typed::<ParamSet>(&pair, store::SCHEMA_VERSION) {
+                Ok(outcome) => {
+                    if let Some(set) = outcome.payload {
+                        let mut set = set;
+                        set.trim_change_log();
+                        if set.change_log.len() == session::paramset::CHANGE_LOG_CAP {
+                            tracing::info!(
+                                target: "audit",
+                                kept = set.change_log.len(),
+                                "parameter-set history loaded at its retention limit"
+                            );
+                        }
                         for note in &outcome.notes {
                             tracing::warn!(target: "audit", ?note, "parameter set load note");
                             let alert = match note {
@@ -687,11 +982,7 @@ impl Actor {
                         self.session.pset = Some(set);
                         return;
                     }
-                    Some(Err(e)) => {
-                        tracing::error!(target: "audit", path = %dir.display(), "parameter set payload invalid: {e}")
-                    }
-                    None => {}
-                },
+                }
                 Err(e) => tracing::error!(
                     target: "audit",
                     code = e.code(),
@@ -829,7 +1120,6 @@ impl Actor {
     }
 
     fn handle_push(&mut self, frame: Frame) {
-        self.mark_rx();
         // Feed the rtt/telemetry window every inbound frame (contract §4 rule 4): the keepalive
         // bookkeeping must see PONG and telemetry alike, whatever the frame was.
         self.session.on_frame(&frame);
@@ -845,6 +1135,11 @@ impl Actor {
                         self.telemetry_tick = tick;
                         self.telemetry_wrap = wrap;
                         self.telemetry_last_raw = last;
+                        let extra_samples = t.values.len()
+                            + usize::from(t.ch == TELEMETRY_CH_MOTOR && t.values.len() >= 2);
+                        if self.telemetry.len() + extra_samples > TELEMETRY_BATCH_CAPACITY {
+                            self.flush_telemetry();
+                        }
                         for (index, value) in t.values.iter().enumerate() {
                             // Contract §4 rule 7: the profile's channel definition wins over the
                             // module table; the module table is the v1.2 / unknown-model fallback.
@@ -882,6 +1177,9 @@ impl Actor {
                             }
                             let cmds = run.tuner.on_telemetry(t.ch, t.ts_ms, &t.values);
                             run.pending.extend(cmds);
+                        }
+                        if self.telemetry.len() >= TELEMETRY_BATCH_CAPACITY {
+                            self.flush_telemetry();
                         }
                     }
                     Err(e) => {
@@ -984,13 +1282,20 @@ impl Actor {
     }
 }
 
-/// `CMD_STATE` reason codes that mean a **latched** stop: an explicit estop (host `0x31` or the
-/// local PB12 button) or a fault (`0x10..0x12`). Any of them raises the frontend estop bar with
-/// `source = "device"`, because motion stays refused until `ESTOP_RESET = 1`.
-///
-/// `0x07` (link watchdog / motion timeout) is deliberately **not** here: the current firmware
-/// treats it as a soft stop — the device goes `IDLE` without latching anything, so it must not be
-/// shown as an estop that needs a reset. The state/reason banner still reports it.
+/// Recognise safety cancellation at ingress, not after a busy actor eventually handles pushes.
+fn is_safety_stop(frame: &Frame) -> bool {
+    match frame.cmd {
+        protocol::CMD_STATE => protocol::parse_state_report(&frame.payload).is_ok_and(|report| {
+            DeviceState::from_report(report.state).0 == DeviceState::Fault || is_estop_reason(report.reason)
+        }),
+        protocol::CMD_HEARTBEAT => protocol::parse_heartbeat(&frame.payload)
+            .is_ok_and(|hb| DeviceState::from_report(hb.state).0 == DeviceState::Fault),
+        _ => false,
+    }
+}
+
+/// Latched stops: explicit host/local estops (`0x02`/`0x08`) and faults (`0x10..0x12`).
+/// IDLE timeouts `0x07`/`0x09` are soft stops, not latches needing ESTOP_RESET.
 fn is_estop_reason(reason: u8) -> bool {
     matches!(
         reason,
@@ -1032,7 +1337,14 @@ pub fn spawn(
     maps: Arc<Maps>,
     profile: Arc<RwLock<Arc<ActiveProfile>>>,
 ) -> HostHandle {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel::<Queued>(HOST_COMMAND_QUEUE_CAPACITY);
+    let (urgent, mut urgent_rx) = mpsc::channel::<Queued>(HOST_URGENT_QUEUE_CAPACITY);
+    let (push_tx, mut push_rx) = mpsc::channel::<Queued>(HOST_PUSH_QUEUE_CAPACITY);
+    let (critical_push_tx, mut critical_push_rx) = mpsc::channel::<Queued>(HOST_CRITICAL_PUSH_QUEUE_CAPACITY);
+    let (safety_signal, mut safety_rx) = watch::channel(0u64);
+    let safety = Arc::new(Safety::default());
+    let push_dropped = Arc::new(AtomicU64::new(0));
+    let safety_push_coalesced = Arc::new(AtomicU64::new(0));
     let info = Arc::new(HostInfo {
         table: table.clone(),
         model: model.clone(),
@@ -1055,7 +1367,8 @@ pub fn spawn(
         model,
         business,
         pset_dir: None,
-        last_rx_ms: last_rx_ms.clone(),
+        safety: safety.clone(),
+        generation: 0,
         telemetry: Vec::new(),
         telemetry_tick: 0,
         telemetry_last_raw: 0,
@@ -1067,40 +1380,124 @@ pub fn spawn(
         autotune: None,
         autotune_seq: 0,
     };
-
-    // 50 ms telemetry batching (appendix A §5.4): the actor drains its buffer on a timer.
-    let flush_tx = tx.clone();
-    tokio::spawn(async move {
-        loop {
-            let ms = perf.read().map(|p| p.telemetry_batch_ms).unwrap_or(50).clamp(10, 1000);
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            if flush_tx.send(HostCmd::FlushTelemetry).is_err() {
-                break;
-            }
-        }
-    });
-    let tick_tx = tx.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if tick_tx.send(HostCmd::Tick).is_err() {
-                break;
-            }
-        }
-    });
+    let mut tick = interval_at((Instant::now() + Duration::from_millis(500)).into(), Duration::from_millis(500));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let flush_period = Duration::from_millis(
+        perf.read().map(|p| p.telemetry_batch_ms).unwrap_or(50).clamp(10, 1000),
+    );
+    let mut flush = interval_at((Instant::now() + flush_period).into(), flush_period);
+    flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     tokio::spawn(async move {
-        // Commands pulled out of the channel to let a `0x31` estop jump ahead of them. They keep
-        // their relative order and run immediately after the stop.
-        let mut deferred: std::collections::VecDeque<HostCmd> = std::collections::VecDeque::new();
+        let mut prefer_push = false;
         loop {
-            let cmd = match deferred.pop_front() {
-                Some(cmd) => cmd,
-                None => match rx.recv().await {
-                    Some(cmd) => cmd,
-                    None => break,
-                },
+            // Control slots can stay ready under a faulty device's report flood. Preserve
+            // cooperative scheduling even when draining them does not await a channel.
+            tokio::task::consume_budget().await;
+            let configured_flush_period = Duration::from_millis(
+                perf.read().map(|p| p.telemetry_batch_ms).unwrap_or(50).clamp(10, 1000),
+            );
+            if flush.period() != configured_flush_period {
+                flush = interval_at((Instant::now() + configured_flush_period).into(), configured_flush_period);
+                flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            }
+            // Stop ingress invalidates intent immediately; service its lane before the FIFO.
+            // Do not drop in-flight Client futures: they own associator cleanup/seq retirement.
+            let wake = if let Ok(command) = urgent_rx.try_recv() {
+                ActorWake::Urgent(command)
+            } else if let Some(control) = actor.safety.take_control() {
+                ActorWake::Urgent(control)
+            } else if prefer_push {
+                tokio::select! {
+                    biased;
+                    result = safety_rx.changed() => ActorWake::SafetySignal(result),
+                    Some(cmd) = urgent_rx.recv() => ActorWake::Urgent(cmd),
+                    _ = flush.tick() => ActorWake::FlushTelemetry,
+                    _ = tick.tick() => ActorWake::Tick,
+                    Some(cmd) = critical_push_rx.recv() => ActorWake::Push(cmd),
+                    Some(cmd) = push_rx.recv() => ActorWake::Push(cmd),
+                    Some(cmd) = rx.recv() => ActorWake::Normal(cmd),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    result = safety_rx.changed() => ActorWake::SafetySignal(result),
+                    Some(cmd) = urgent_rx.recv() => ActorWake::Urgent(cmd),
+                    _ = flush.tick() => ActorWake::FlushTelemetry,
+                    _ = tick.tick() => ActorWake::Tick,
+                    Some(cmd) = critical_push_rx.recv() => ActorWake::Push(cmd),
+                    Some(cmd) = rx.recv() => ActorWake::Normal(cmd),
+                    Some(cmd) = push_rx.recv() => ActorWake::Push(cmd),
+                }
             };
+            if matches!(wake, ActorWake::Push(_) | ActorWake::Normal(_)) {
+                prefer_push = !prefer_push;
+            }
+            let queued = match wake {
+                ActorWake::SafetySignal(Ok(())) => {
+                    // The signal only wakes the loop. Fixed-size control slots are drained
+                    // before it waits again, including when several stops share one signal.
+                    continue;
+                }
+                ActorWake::SafetySignal(Err(_)) => break,
+                ActorWake::Urgent(cmd) | ActorWake::Normal(cmd) | ActorWake::Push(cmd) => cmd,
+                ActorWake::FlushTelemetry => {
+                    actor.flush_telemetry();
+                    actor.pump_autotune().await;
+                    continue;
+                }
+                ActorWake::Tick => {
+                    actor.tick();
+                    // Deadlines first (the tuner's step hold / settle window), then the
+                    // keepalive PING, whose cadence remains independent of action ACKs.
+                    if actor.autotune.is_some() {
+                        if let Some(run) = actor.autotune.as_mut() {
+                            let cmds = run.tuner.on_tick(actor.telemetry_tick);
+                            run.pending.extend(cmds);
+                        }
+                        actor.pump_autotune().await;
+                    }
+                    let (mut s1, _s2) = actor.senders();
+                    if let Ok(Some(rtt)) = actor.session.keepalive_ping(Instant::now(), &mut s1).await {
+                        let _ = actor.bus.send(ServerEvent::Latency {
+                            view: json!({
+                                "cmd": protocol::CMD_PING,
+                                "pingRttMs": rtt,
+                                "sentToAckMs": null,
+                                "ackToMotionMs": null,
+                                "sentToMotionMs": null,
+                            }),
+                        });
+                    }
+                    continue;
+                }
+            };
+            let generation = actor.safety.generation();
+            if actor.generation != generation {
+                // A stop may arrive just after select chose a FIFO item. Never rebase an
+                // existing run to the new epoch while its urgent stop is still pending.
+                actor.discard_autotune();
+            }
+            actor.generation = generation;
+            let queued_generation = queued.generation;
+            let stop_count = queued.stop_count;
+            let cmd = queued.cmd;
+            if cmd.is_push() && queued_generation != actor.generation && !cmd.is_state_report() {
+                continue;
+            }
+            let completes_stop = matches!(cmd, HostCmd::Estop { .. } | HostCmd::LinkUp(false))
+                || matches!(&cmd, HostCmd::Push(frame) if is_safety_stop(frame));
+            if queued.generation != actor.generation && cmd.is_state_report() && !completes_stop {
+                // A heartbeat/state sampled before a newer fault/stop/link-loss cannot undo it.
+                continue;
+            }
+            if queued.generation != actor.generation && cmd.invalidated_by_stop() {
+                cmd.reject_stale();
+                continue;
+            }
+            if completes_stop {
+                actor.discard_autotune();
+            }
             macro_rules! answer {
                 ($reply:expr, $result:expr) => {{
                     let result: HostResult = $result;
@@ -1425,7 +1822,25 @@ pub fn spawn(
                     answer!(reply, result);
                 }
                 HostCmd::Push(frame) => {
-                    actor.handle_push(frame);
+                    if matches!(frame.cmd, CMD_STATE | CMD_HEARTBEAT) {
+                        // Serialize applying state pushes against stop ingress. If the stop wins
+                        // this lock, an older state cannot overwrite it; if this push wins, it is
+                        // applied before the newly enqueued stop and then superseded by that stop.
+                        let safety_ref = actor.safety.clone();
+                        let mut safety = safety_ref.state.lock().unwrap();
+                        if queued_generation != safety.generation && !completes_stop {
+                            continue;
+                        }
+                        actor.handle_push(frame);
+                        if completes_stop {
+                            Safety::complete_stops(&mut safety, stop_count);
+                        }
+                    } else {
+                        actor.handle_push(frame);
+                        if completes_stop {
+                            actor.safety.complete_stops_count(stop_count);
+                        }
+                    }
                 }
                 HostCmd::LinkUp(up) => {
                     if !up {
@@ -1435,43 +1850,18 @@ pub fn spawn(
                             rt.sm.on_link_lost();
                         }
                         actor.last_state = DeviceState::Disconnected;
+                        actor.safety.complete_stops_count(stop_count);
                     }
-                    actor.mark_rx();
                 }
                 // ---- v1.3 actions (contract §2) -----------------------------------------
                 // Every one of these runs here, on the actor thread, so a motion command can
                 // never overlap another device request. The capability gate is not re-checked
                 // here: `Session` consults `caps_allow` at the single send point (rule 1).
                 HostCmd::Estop { source, reply } => {
-                    // Contract §4 rule 3: the stop must not sit behind commands that have not
-                    // started. Queued **motion** commands are *discarded*, not replayed: replaying
-                    // them would start the car again right after the operator asked it to stop.
-                    // Each dropped caller gets an explicit rejection so no UI request is left
-                    // waiting; read-only requests are kept in order and run after the stop.
-                    fn keep(cmd: HostCmd, out: &mut std::collections::VecDeque<HostCmd>) {
-                        match cmd {
-                            HostCmd::MotorCtrl { reply, .. }
-                            | HostCmd::ServoCtrl { reply, .. }
-                            | HostCmd::ChassisMove { reply, .. } => {
-                                let _ = reply.send(Err(OpsError::new(
-                                    errors::DEVICE_BUSY,
-                                    "急停已执行：排队中的运动指令被丢弃".to_string(),
-                                )));
-                            }
-                            other => out.push_back(other),
-                        }
-                    }
-                    let mut kept = std::collections::VecDeque::new();
-                    while let Some(c) = deferred.pop_front() {
-                        keep(c, &mut kept);
-                    }
-                    deferred = kept;
-                    while let Ok(next) = rx.try_recv() {
-                        keep(next, &mut deferred);
-                    }
                     let mut es = actor.estop_sender();
                     let result = actor.session.estop(&mut es).await;
                     let out = actor.finish_action(source, CMD_ESTOP, result);
+                    actor.safety.complete_stops_count(stop_count);
                     answer!(reply, out);
                 }
                 HostCmd::MotorCtrl { motor_id, mode, target, timeout_ms, reply } => {
@@ -1524,44 +1914,23 @@ pub fn spawn(
                     let result = actor.handle_autotune(op).await;
                     answer!(reply, result);
                 }
-                HostCmd::FlushTelemetry => {
-                    actor.flush_telemetry();
-                    actor.pump_autotune().await;
-                }
-                HostCmd::Tick => {
-                    actor.tick();
-                    // Deadlines first (the tuner's step hold / settle window), then the
-                    // dual-speed keepalive PING, whose cadence is independent of action ACKs.
-                    if actor.autotune.is_some() {
-                        if let Some(run) = actor.autotune.as_mut() {
-                            // The tuner's clock must match the samples it is fed: telemetry carries the device's
-                            // 32-bit uptime millis, not the host's epoch millis. Using `now_ms()`
-                            // here made every sample look older than the step start, so the fit
-                            // never saw a response ("样本不足"). `telemetry_tick` is that same
-                            // device clock, unwrapped.
-                            let cmds = run.tuner.on_tick(actor.telemetry_tick);
-                            run.pending.extend(cmds);
-                        }
-                        actor.pump_autotune().await;
-                    }
-                    let (mut s1, _s2) = actor.senders();
-                    if let Ok(Some(rtt)) = actor.session.keepalive_ping(Instant::now(), &mut s1).await {
-                        let _ = actor.bus.send(ServerEvent::Latency {
-                            view: json!({
-                                "cmd": protocol::CMD_PING,
-                                "pingRttMs": rtt,
-                                "sentToAckMs": null,
-                                "ackToMotionMs": null,
-                                "sentToMotionMs": null,
-                            }),
-                        });
-                    }
-                }
             }
         }
     });
 
-    HostHandle { tx, last_rx_ms, link_up, info }
+    HostHandle {
+        tx,
+        urgent,
+        push_tx,
+        critical_push_tx,
+        safety_signal,
+        safety,
+        push_dropped,
+        safety_push_coalesced,
+        last_rx_ms,
+        link_up,
+        info,
+    }
 }
 
 fn read_json(out: ReadOutcome) -> Json {
@@ -1686,11 +2055,26 @@ pub fn sim_config(table: &ModelTable, opts: &SimOptions) -> transport::SimConfig
 /// Minimal handle for unit tests that only need the pipeline to have somewhere to push.
 #[doc(hidden)]
 pub fn spawn_for_tests() -> HostHandle {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(HOST_COMMAND_QUEUE_CAPACITY);
     drop(rx);
     let table = ModelTable { model: "test".into(), business_type: "test".into(), params: Vec::new() };
+    let (urgent, urgent_rx) = mpsc::channel(HOST_URGENT_QUEUE_CAPACITY);
+    drop(urgent_rx);
+    let (push_tx, push_rx) = mpsc::channel(HOST_PUSH_QUEUE_CAPACITY);
+    drop(push_rx);
+    let (critical_push_tx, critical_push_rx) = mpsc::channel(HOST_CRITICAL_PUSH_QUEUE_CAPACITY);
+    drop(critical_push_rx);
+    let (safety_signal, safety_rx) = watch::channel(0);
+    drop(safety_rx);
     HostHandle {
         tx,
+        urgent,
+        push_tx,
+        critical_push_tx,
+        safety_signal,
+        safety: Arc::new(Safety::default()),
+        push_dropped: Arc::new(AtomicU64::new(0)),
+        safety_push_coalesced: Arc::new(AtomicU64::new(0)),
         last_rx_ms: Arc::new(AtomicU64::new(now_ms())),
         link_up: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         info: Arc::new(HostInfo {
@@ -1711,17 +2095,201 @@ pub fn perf_path(config_dir: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_estop_reason, unwrap_tick};
+    use super::*;
     use protocol::{
         REASON_HOST_ESTOP, REASON_LIFT_SOFT_LIMIT, REASON_LIFT_STALL, REASON_LINK_WATCHDOG,
         REASON_LOCAL_ESTOP, REASON_NO_ENCODER_FB,
     };
+
+    struct QueuedHost {
+        handle: HostHandle,
+        normal: mpsc::Receiver<Queued>,
+        urgent: mpsc::Receiver<Queued>,
+        telemetry: mpsc::Receiver<Queued>,
+        critical: mpsc::Receiver<Queued>,
+        _signal: watch::Receiver<u64>,
+    }
+
+    fn queued_host() -> QueuedHost {
+        let (tx, normal) = mpsc::channel(HOST_COMMAND_QUEUE_CAPACITY);
+        let (urgent_tx, urgent) = mpsc::channel(HOST_URGENT_QUEUE_CAPACITY);
+        let (push_tx, telemetry) = mpsc::channel(HOST_PUSH_QUEUE_CAPACITY);
+        let (critical_push_tx, critical) = mpsc::channel(HOST_CRITICAL_PUSH_QUEUE_CAPACITY);
+        let (safety_signal, signal) = watch::channel(0);
+        let handle = HostHandle {
+            tx,
+            urgent: urgent_tx,
+            push_tx,
+            critical_push_tx,
+            safety_signal,
+            ..spawn_for_tests()
+        };
+        QueuedHost { handle, normal, urgent, telemetry, critical, _signal: signal }
+    }
+
+    fn stop_command() -> HostCmd {
+        HostCmd::Estop { source: "test", reply: oneshot::channel().0 }
+    }
+
+    fn state_frame(state: DeviceState, reason: u8) -> Frame {
+        Frame::device(CMD_STATE, protocol::encode_state_report(protocol::StateReport {
+            state: state.report_value(), reason,
+        })).unwrap()
+    }
+
+    #[test]
+    fn command_queues_reject_overload_without_creating_phantom_stops() {
+        let mut queued = queued_host();
+        for _ in 0..HOST_COMMAND_QUEUE_CAPACITY {
+            queued.handle.enqueue(HostCmd::Status(oneshot::channel().0)).unwrap();
+        }
+        assert_eq!(queued.handle.enqueue(HostCmd::Status(oneshot::channel().0)).unwrap_err().code, errors::DEVICE_BUSY);
+        assert_eq!(queued.normal.len(), HOST_COMMAND_QUEUE_CAPACITY);
+        for _ in 0..HOST_URGENT_QUEUE_CAPACITY {
+            queued.handle.enqueue(stop_command()).unwrap();
+        }
+        let generation = queued.handle.safety.generation();
+        assert_eq!(generation, HOST_URGENT_QUEUE_CAPACITY as u64);
+        assert_eq!(queued.handle.enqueue(stop_command()).unwrap_err().code, errors::DEVICE_BUSY);
+        assert_eq!(queued.handle.safety.generation(), generation);
+        assert_eq!(queued.urgent.len(), HOST_URGENT_QUEUE_CAPACITY);
+
+        // Link loss still cancels in-flight work even when every explicit-stop slot is full.
+        queued.handle.set_link(false).unwrap();
+        assert_eq!(queued.handle.safety.generation(), generation + 1);
+        let control = queued.handle.safety.take_control().unwrap();
+        assert!(matches!(control.cmd, HostCmd::LinkUp(false)));
+        queued.handle.safety.complete_stops_count(control.stop_count);
+        while let Ok(stop) = queued.urgent.try_recv() {
+            queued.handle.safety.complete_stops_count(stop.stop_count);
+        }
+        assert_eq!(queued.handle.safety.state.lock().unwrap().pending_stops, 0);
+    }
+
+    #[test]
+    fn telemetry_cannot_fill_critical_or_safety_lanes() {
+        let mut queued = queued_host();
+        let telemetry = Frame::device(CMD_TELEMETRY, vec![0; 5]).unwrap();
+        for _ in 0..HOST_PUSH_QUEUE_CAPACITY {
+            assert_eq!(queued.handle.push(telemetry.clone()), PushAdmission::Queued);
+        }
+        assert_eq!(queued.handle.push(telemetry), PushAdmission::Dropped);
+        assert_eq!(queued.handle.push_dropped(), 1);
+        assert_eq!(queued.telemetry.len(), HOST_PUSH_QUEUE_CAPACITY);
+
+        let state = state_frame(DeviceState::Idle, 0);
+        assert_eq!(queued.handle.push(state.clone()), PushAdmission::Queued);
+        assert_eq!(queued.critical.try_recv().unwrap().generation, 0);
+        for _ in 0..HOST_CRITICAL_PUSH_QUEUE_CAPACITY {
+            assert_eq!(queued.handle.push(state.clone()), PushAdmission::Queued);
+        }
+        assert_eq!(queued.handle.push(state), PushAdmission::Overloaded);
+        assert!(!queued.handle.link_up());
+        assert!(matches!(queued.handle.safety.take_control().unwrap().cmd, HostCmd::LinkUp(false)));
+    }
+
+    #[test]
+    fn repeated_fault_reports_are_bounded_and_all_stop_counts_are_retired() {
+        let queued = queued_host();
+        for _ in 0..10_000 {
+            assert_eq!(queued.handle.push(state_frame(DeviceState::Fault, REASON_LIFT_STALL)), PushAdmission::SafetyStopQueued);
+        }
+        let heartbeat = Frame::device(CMD_HEARTBEAT, protocol::encode_heartbeat(protocol::Heartbeat {
+            state: DeviceState::Fault.report_value(),
+        })).unwrap();
+        queued.handle.push(heartbeat);
+        assert_eq!(queued.handle.urgent_queue_len(), 1);
+        assert_eq!(queued.handle.safety_push_coalesced(), 10_000);
+        let control = queued.handle.safety.take_control().unwrap();
+        assert_eq!(control.stop_count, 10_001);
+        let HostCmd::Push(frame) = control.cmd else { panic!("expected the retained fault") };
+        assert_eq!(frame.cmd, CMD_STATE, "a heartbeat must retain the STATE reason");
+        queued.handle.safety.complete_stops_count(control.stop_count);
+        let safety = queued.handle.safety.state.lock().unwrap();
+        assert_eq!(safety.pending_stops, 0);
+        assert!(safety.generation_before_pending_stops.is_none());
+    }
+
+    #[test]
+    fn commands_arriving_during_coalesced_stops_keep_the_pre_stop_generation() {
+        let mut queued = queued_host();
+        queued.handle.set_link(false).unwrap();
+        queued.handle.set_link(false).unwrap();
+        queued.handle.push(state_frame(DeviceState::Fault, REASON_NO_ENCODER_FB));
+        queued.handle.enqueue(HostCmd::SaveFlash(oneshot::channel().0)).unwrap();
+        assert_eq!(queued.normal.try_recv().unwrap().generation, 0);
+        while let Some(stop) = queued.handle.safety.take_control() {
+            queued.handle.safety.complete_stops_count(stop.stop_count);
+        }
+        queued.handle.enqueue(HostCmd::SaveFlash(oneshot::channel().0)).unwrap();
+        assert_eq!(queued.normal.try_recv().unwrap().generation, queued.handle.safety.generation());
+    }
+
+    #[test]
+    fn closed_host_reports_not_connected_without_advancing_safety() {
+        let handle = spawn_for_tests();
+        assert_eq!(handle.enqueue(stop_command()).unwrap_err().code, errors::NOT_CONNECTED);
+        assert_eq!(handle.safety.generation(), 0);
+        assert_eq!(handle.set_link(false).unwrap_err().code, errors::NOT_CONNECTED);
+    }
+
+    #[test]
+    fn fault_reason_is_handled_before_a_later_link_loss() {
+        let queued = queued_host();
+        queued.handle.push(state_frame(DeviceState::Fault, REASON_LIFT_STALL));
+        queued.handle.set_link(false).unwrap();
+        let first = queued.handle.safety.take_control().unwrap();
+        let second = queued.handle.safety.take_control().unwrap();
+        assert!(matches!(first.cmd, HostCmd::Push(_)));
+        assert!(matches!(second.cmd, HostCmd::LinkUp(false)));
+        queued.handle.safety.complete_stops_count(first.stop_count + second.stop_count);
+        assert_eq!(queued.handle.safety.state.lock().unwrap().pending_stops, 0);
+    }
+
+    #[tokio::test]
+    async fn telemetry_flushes_while_the_push_lane_stays_busy() {
+        let client = Arc::new(Client::new(session::RetryPolicy::default(), false));
+        let (bus, mut events) = broadcast::channel(128);
+        let metrics = Arc::new(Metrics::default());
+        let host = spawn(
+            client,
+            Arc::new(Mutex::new(DeviceRuntime::new())),
+            bus,
+            metrics.clone(),
+            ModelTable { model: "test".into(), business_type: "test".into(), params: Vec::new() },
+            Arc::new(Gate::from_rules(Vec::new())),
+            PathBuf::new(),
+            "test".into(),
+            Vec::new(),
+            Arc::new(RwLock::new(Performance { telemetry_batch_ms: 10, ..Default::default() })),
+            Arc::new(Maps::default()),
+            Arc::new(RwLock::new(Arc::new(ActiveProfile::generic_v1_2()))),
+        );
+        let telemetry = protocol::Telemetry { ch: 2, ts_ms: 1, values: vec![1.0] };
+        let frame = Frame::device(CMD_TELEMETRY, telemetry.encode().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < until {
+            for _ in 0..64 {
+                host.push(frame.clone());
+            }
+            tokio::task::yield_now().await;
+        }
+        host.status().await.unwrap();
+        assert!(metrics.telemetry_samples.load(Ordering::Relaxed) > 0, "a busy push lane must not starve flushing");
+        while let Ok(event) = events.try_recv() {
+            if let ServerEvent::Telemetry { samples, .. } = event {
+                assert!(samples.len() <= TELEMETRY_BATCH_CAPACITY);
+            }
+        }
+        assert!(host.push_queue_len() <= host.push_queue_capacity());
+    }
 
     /// Soft timeouts must not look like a latched estop: `0x07` leaves the device `IDLE` and
     /// needs no `ESTOP_RESET`, while explicit estops and the `0x10..0x12` faults stay latched.
     #[test]
     fn soft_watchdog_is_not_an_estop_but_faults_are() {
         assert!(!is_estop_reason(REASON_LINK_WATCHDOG));
+        assert!(!is_estop_reason(0x09), "IDLE command timeout is not a fault latch");
         for reason in [
             REASON_HOST_ESTOP,
             REASON_LOCAL_ESTOP,

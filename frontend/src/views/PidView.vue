@@ -52,6 +52,24 @@ const motors = computed(() => dev.profile?.motors ?? [])
 const liftId = computed(() => motors.value.find((m) => m.id === 4)?.id ?? motors.value[0]?.id ?? 0)
 const cmd = reactive({ motorId: 0, mode: 1, value: 5, timeoutMs: 4000 })
 const cmdBusy = ref(false)
+const hasBoardDiagnostics = computed(() => ['BD_READY', 'PID_PENDING'].every((id) => dev.params.some((p) => p.id === id)))
+const readingBoard = ref(false)
+const boardSnapshot = ref('尚未读取')
+async function readBoardReadiness() {
+  if (!dev.connected || readingBoard.value) return
+  readingBoard.value = true
+  boardSnapshot.value = '读取中（不会发送运动）'
+  try {
+    const pending = await dev.readParam('PID_PENDING', true)
+    const ready = await dev.readParam('BD_READY', true)
+    const snapshot = pending == null || ready == null ? '未知（旧固件可能不支持）'
+      : ready === 1 && pending === 0 ? '就绪快照；仍须确认无急停 / 故障后人工发起动作'
+      : `未就绪快照：BD_READY=${ready} / PID_PENDING=${pending}`
+    boardSnapshot.value = `${snapshot} · ${new Date().toLocaleTimeString()}`
+  } finally {
+    readingBoard.value = false
+  }
+}
 /** Two collapsible parameter lists: position loop and speed loop. */
 const collapsed = reactive<Record<string, boolean>>({})
 /** Keep the selection valid once the profile arrives. */
@@ -101,8 +119,14 @@ async function sendStop() {
       <div>
         <h1>电机 PID</h1>
         <p>选电机与模式 → 发目标 → 在上方曲线看目标/实测的跟随；六个环参数在左侧，可折叠。</p>
+        <p>PID 回读一致只表示固件 RAM 期望值已接收，不证明电机板已应用或写入 Flash。State / Busy 拒绝不会自动重发运动。</p>
       </div>
     </header>
+
+    <p v-if="hasBoardDiagnostics">
+      <button class="btn" :disabled="!dev.connected || readingBoard" @click="readBoardReadiness">{{ readingBoard ? '读取中…' : '读取电机板就绪状态' }}</button>
+      {{ boardSnapshot }}。快照不是持续就绪保证，也不是 Flash 回读确证；不会自动重试或启动运动。
+    </p>
 
     <div class="pid-layout">
       <!-- 左侧：两个可折叠的参数列表（位置环 / 速度环） -->
@@ -139,7 +163,7 @@ async function sendStop() {
             <input class="num" type="number" step="0.5" v-model.number="cmd.value" />
             <template v-if="cmdRange">（{{ cmdRange.min }}–{{ cmdRange.max }}）</template>
           </label>
-          <label>超时 <input class="num" type="number" min="0" step="500" v-model.number="cmd.timeoutMs" /> ms</label>
+          <label>超时 <input class="num" type="number" min="0" step="500" v-model.number="cmd.timeoutMs" /> ms（0 的执行时限由固件决定，保护和看门狗仍有效）</label>
           <button class="btn" :disabled="!cmdOk || !cmdEnabled" @click="sendTarget()">发送目标</button>
           <button class="btn danger" :disabled="!cmdEnabled" @click="sendStop()">停止</button>
           <span v-if="cmdBusy" class="mini">发送中…</span>
